@@ -165,8 +165,8 @@ def _compute_minhash(shingles: set[str], num_perm: int = 128) -> Any:
     """Build a MinHash signature (datasketch if installed, else deterministic pure-Python fallback)."""
     if _HAS_DATASKETCH:
         mh = _DatasketchMinHash(num_perm=num_perm)
-        for sh in shingles:
-            mh.update(sh.encode("utf-8"))
+        if shingles:
+            mh.update_batch([sh.encode("utf-8") for sh in shingles])
         return mh
     # Deterministic pure-Python fallback: store raw shingles for exact Jaccard
     return frozenset(shingles)
@@ -238,7 +238,11 @@ def build_contamination_index(
     }
 
 
-def check_contaminated(text: str, index: dict[str, Any]) -> tuple[bool, str | None]:
+def check_contaminated(
+    text: str,
+    index: dict[str, Any],
+    precomputed_sig: Any | None = None,
+) -> tuple[bool, str | None]:
     """Check a candidate text against the contamination index. Returns (is_hit, reason)."""
     norm = normalize_prompt(text)
     if not norm:
@@ -261,8 +265,11 @@ def check_contaminated(text: str, index: dict[str, Any]) -> tuple[bool, str | No
         if marker in norm:
             return True, "title_or_entrypoint_match"
 
-    shingles = _shingles_for_minhash(norm)
-    sig = _compute_minhash(shingles, num_perm=int(index.get("num_perm", 128)))
+    if precomputed_sig is not None:
+        sig = precomputed_sig
+    else:
+        shingles = _shingles_for_minhash(norm)
+        sig = _compute_minhash(shingles, num_perm=int(index.get("num_perm", 128)))
     threshold = float(index.get("jaccard_threshold", 0.70))
 
     if index.get("lsh") is not None:
@@ -291,6 +298,8 @@ def deduplicate_records(
     records: list[dict[str, Any]],
     jaccard_threshold: float = 0.85,
     num_perm: int = 128,
+    sig_cache: dict[str, Any] | None = None,
+    progress_every: int = 25_000,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Pre-sampling exact-SHA256 + problem_id + MinHash LSH (Jaccard >= 0.85) dedup."""
     seen_exact: set[str] = set()
@@ -300,8 +309,9 @@ def deduplicate_records(
     fallback_sigs: list[frozenset[str]] = []
 
     kept: list[dict[str, Any]] = []
+    total_records = len(records)
     stats = {
-        "input_count": len(records),
+        "input_count": total_records,
         "dropped_empty": 0,
         "dropped_problem_id": 0,
         "dropped_exact": 0,
@@ -310,6 +320,11 @@ def deduplicate_records(
     }
 
     for idx, rec in enumerate(records):
+        if progress_every > 0 and idx > 0 and idx % progress_every == 0:
+            _log_stage(
+                f"Dedup progress: {idx}/{total_records} kept={len(kept)} "
+                f"(exact={stats['dropped_exact']} minhash={stats['dropped_minhash']})"
+            )
         turn1, full = _record_user_text(rec)
         norm_t1 = normalize_prompt(turn1)
         norm_full = normalize_prompt(full)
@@ -360,6 +375,10 @@ def deduplicate_records(
         seen_exact.add(h_full)
         if pid_key is not None:
             seen_problem_ids.add(pid_key)
+        if sig_cache is not None:
+            rec_id = rec.get("id")
+            if rec_id is not None:
+                sig_cache[str(rec_id)] = sig
         kept.append(rec)
 
     stats["kept_count"] = len(kept)
@@ -1187,7 +1206,13 @@ def main(argv: list[str] | None = None) -> int:
         status="deduplicating",
         progress_pct=55.0,
     )
-    deduped, dedup_stats = deduplicate_records(all_candidates, jaccard_threshold=0.85, num_perm=128)
+    sig_cache: dict[str, Any] = {}
+    deduped, dedup_stats = deduplicate_records(
+        all_candidates,
+        jaccard_threshold=0.85,
+        num_perm=128,
+        sig_cache=sig_cache,
+    )
     del all_candidates
     gc.collect()
 
@@ -1199,11 +1224,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     clean_by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
     decontam_drops: dict[str, int] = defaultdict(int)
-    for rec in deduped:
+    total_deduped = len(deduped)
+    for idx, rec in enumerate(deduped):
+        if idx > 0 and idx % 25_000 == 0:
+            kept_so_far = sum(len(v) for v in clean_by_bucket.values())
+            _log_stage(
+                f"Decontam progress: {idx}/{total_deduped} kept={kept_so_far} "
+                f"dropped={sum(decontam_drops.values())}"
+            )
         _, full_text = _record_user_text(rec)
-        hit, reason = check_contaminated(full_text, eval_index)
+        rec_id = str(rec.get("id", ""))
+        hit, reason = check_contaminated(
+            full_text,
+            eval_index,
+            precomputed_sig=sig_cache.get(rec_id),
+        )
         if hit:
             decontam_drops[reason or "unknown"] += 1
+            sig_cache.pop(rec_id, None)
             continue
         clean_by_bucket[rec["_bucket"]].append(rec)
     del deduped
@@ -1245,7 +1283,12 @@ def main(argv: list[str] | None = None) -> int:
             if len(chosen) >= quota:
                 break
             _, full_text = _record_user_text(rec)
-            hit_ho, _ = check_contaminated(full_text, heldout_index)
+            rec_id = str(rec.get("id", ""))
+            hit_ho, _ = check_contaminated(
+                full_text,
+                heldout_index,
+                precomputed_sig=sig_cache.get(rec_id),
+            )
             if hit_ho:
                 decontam_drops["heldout_overlap"] += 1
                 continue
@@ -1253,6 +1296,7 @@ def main(argv: list[str] | None = None) -> int:
         actual_counts[bucket] = len(chosen)
         train_records.extend(chosen)
 
+    del clean_by_bucket
     rng.shuffle(train_records)
 
     # Final Gate G1.1 Verification Audit (re-verify 0 hits across eval + heldout)
@@ -1268,12 +1312,16 @@ def main(argv: list[str] | None = None) -> int:
     ocr2_pids_seen: set[str] = set()
     ocr2_cross_split_dups = 0
 
-    for rec in train_records:
+    for idx, rec in enumerate(train_records):
+        if idx > 0 and idx % 25_000 == 0:
+            _log_stage(f"Gate G1.1 audit progress: {idx}/{len(train_records)}")
         _, full_text = _record_user_text(rec)
-        hit_e, _ = check_contaminated(full_text, eval_index)
+        rec_id = str(rec.get("id", ""))
+        rec_sig = sig_cache.get(rec_id)
+        hit_e, _ = check_contaminated(full_text, eval_index, precomputed_sig=rec_sig)
         if hit_e:
             post_eval_hits += 1
-        hit_h, _ = check_contaminated(full_text, heldout_index)
+        hit_h, _ = check_contaminated(full_text, heldout_index, precomputed_sig=rec_sig)
         if hit_h:
             post_heldout_hits += 1
         if rec.get("source") == "opencodereasoning2":
@@ -1284,6 +1332,9 @@ def main(argv: list[str] | None = None) -> int:
                 ocr2_cross_split_dups += 1
             elif pid is not None:
                 ocr2_pids_seen.add(pid)
+
+    del sig_cache
+    gc.collect()
 
     residual_non_user = _assert_zero_assistant_or_system(train_records) + _assert_zero_assistant_or_system(heldout_records)
 

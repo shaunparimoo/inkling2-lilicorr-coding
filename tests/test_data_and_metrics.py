@@ -92,6 +92,22 @@ def test_deduplicate_records() -> None:
     assert stats["dropped_problem_id"] == 1
     assert stats["dropped_exact"] == 1
 
+    # Verify optional sig_cache + precomputed_sig reuse matches uncached check_contaminated
+    sig_cache: dict[str, object] = {}
+    kept_cached, _ = deduplicate_records(records, jaccard_threshold=0.85, sig_cache=sig_cache)
+    assert [r["id"] for r in kept_cached] == ["1", "4"]
+    assert set(sig_cache.keys()) == {"1", "4"}
+    eval_idx = build_contamination_index(
+        ["Solve minimum spanning tree using Kruskal algorithm in Python with edge weights."],
+        ngram_size=13,
+        jaccard_threshold=0.60,
+    )
+    for rec in kept_cached:
+        text = rec["messages"][0]["content"]
+        assert check_contaminated(text, eval_idx, precomputed_sig=sig_cache[rec["id"]]) == check_contaminated(
+            text, eval_idx
+        )
+
 
 def test_hydrate_ocr2_records_rejects_placeholders() -> None:
     raw_rows = [
