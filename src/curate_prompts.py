@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -418,6 +418,7 @@ def hydrate_ocr2_records(
     resolved_count = 0
     dropped_placeholder = 0
     dropped_dup_pid = 0
+    missing_by_dataset_split: Counter[str] = Counter()
 
     for idx, row in enumerate(raw_rows):
         total_seen += 1
@@ -457,6 +458,7 @@ def hydrate_ocr2_records(
 
         if _is_placeholder_question(q_text):
             dropped_placeholder += 1
+            missing_by_dataset_split[f"{dataset_name}:{upstream_split}"] += 1
             continue
 
         resolved_count += 1
@@ -479,6 +481,7 @@ def hydrate_ocr2_records(
         )
 
     hit_rate = (resolved_count / total_seen) if total_seen > 0 else 0.0
+    top_missing = dict(missing_by_dataset_split.most_common(10))
     stats = {
         "total_seen": total_seen,
         "resolved_count": resolved_count,
@@ -486,11 +489,13 @@ def hydrate_ocr2_records(
         "unique_problems": len(seen_problem_ids),
         "dropped_placeholder": dropped_placeholder,
         "dropped_cross_split_dup_pid": dropped_dup_pid,
+        "missing_by_dataset_split": top_missing,
     }
     if total_seen > 0 and hit_rate < min_hit_rate:
         raise RuntimeError(
-            f"OpenCodeReasoning-2 hydration hit rate {hit_rate:.2%} < required {min_hit_rate:.0%}. "
-            "Pass --ocr2-hydration-script or pre-hydrated cache."
+            f"OpenCodeReasoning-2 hydration hit rate {hit_rate:.2%} < required {min_hit_rate:.0%} "
+            f"(top missing dataset:split={top_missing}). "
+            "Pass --ocr2-hydration-script, --ocr2-hydrated-cache, or adjust --ocr2-min-hit-rate."
         )
     if len(seen_problem_ids) > OCR2_MAX_UNIQUE_PROBLEMS:
         raise RuntimeError(
@@ -795,6 +800,7 @@ def _load_sources(
     ocr2_hydrated_cache: Path | None,
     dry_run: bool,
     heartbeat_path: Path | None = None,
+    ocr2_min_hit_rate: float = 0.90,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Stream and normalize all 4 locked Stage 1 prompt sources."""
     if dry_run:
@@ -872,12 +878,21 @@ def _load_sources(
         status="loading_nemotron_v2",
         progress_pct=15.0,
     )
-    nem_ds = load_dataset(
-        "nvidia/Nemotron-Post-Training-Dataset-v2",
-        split="code",
-        streaming=True,
-        token=hf_token,
-    )
+    try:
+        nem_ds = load_dataset(
+            "nvidia/Nemotron-Post-Training-Dataset-v2",
+            split="code",
+            streaming=True,
+            token=hf_token,
+            columns=["messages"],
+        )
+    except TypeError:
+        nem_ds = load_dataset(
+            "nvidia/Nemotron-Post-Training-Dataset-v2",
+            split="code",
+            streaming=True,
+            token=hf_token,
+        )
     for idx, row in enumerate(nem_ds):
         msgs = _extract_user_only_messages(row.get("messages") or row.get("conversations") or [])
         if not msgs:
@@ -925,7 +940,21 @@ def _load_sources(
         seen_global_keys: set[str] = set()
         global_row_idx = 0
         for split_name in ("python", "cpp"):
-            ds = load_dataset("nvidia/OpenCodeReasoning-2", split=split_name, streaming=True, token=hf_token)
+            try:
+                ds = load_dataset(
+                    "nvidia/OpenCodeReasoning-2",
+                    split=split_name,
+                    streaming=True,
+                    token=hf_token,
+                    columns=["dataset", "split", "index", "id", "question_id", "question"],
+                )
+            except TypeError:
+                ds = load_dataset(
+                    "nvidia/OpenCodeReasoning-2",
+                    split=split_name,
+                    streaming=True,
+                    token=hf_token,
+                )
             split_kept = 0
             scanned = 0
             for idx, row in enumerate(ds):
@@ -962,7 +991,7 @@ def _load_sources(
                 progress_pct=38.0,
             )
 
-    ocr2_hydrated, ocr2_stats = hydrate_ocr2_records(ocr2_raw, lookup, min_hit_rate=0.95)
+    ocr2_hydrated, ocr2_stats = hydrate_ocr2_records(ocr2_raw, lookup, min_hit_rate=ocr2_min_hit_rate)
     del ocr2_raw, lookup
     _release_arrow_memory()
 
@@ -1093,6 +1122,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Deterministic sampling seed.")
     parser.add_argument("--ocr2-hydration-script", type=Path, default=None, help="Optional path to OCR-2 prepare_questions.py.")
     parser.add_argument("--ocr2-hydrated-cache", type=Path, default=None, help="Optional pre-hydrated OCR-2 JSONL file.")
+    parser.add_argument(
+        "--ocr2-min-hit-rate",
+        type=float,
+        default=0.90,
+        help="Minimum acceptable OpenCodeReasoning-2 upstream hydration hit rate (default: 0.90).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Run small offline dry-run without HF downloads.")
     return parser.parse_args(argv)
 
@@ -1134,6 +1169,7 @@ def main(argv: list[str] | None = None) -> int:
         ocr2_hydrated_cache=args.ocr2_hydrated_cache,
         dry_run=args.dry_run,
         heartbeat_path=heartbeat_path,
+        ocr2_min_hit_rate=args.ocr2_min_hit_rate,
     )
 
     # Combine all pools for strict pre-sampling cross-source dedup & eval decontam

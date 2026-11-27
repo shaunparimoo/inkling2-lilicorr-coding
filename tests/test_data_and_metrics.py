@@ -25,6 +25,7 @@ from src.curate_prompts import (
     extract_ngrams,
     hydrate_ocr2_records,
     normalize_prompt,
+    parse_args,
 )
 from src.generate_traces import find_completed_shards
 
@@ -229,6 +230,30 @@ def test_hydrate_ocr2_records_deduplicates_on_question_id_not_per_row_id() -> No
     assert stats["hit_rate"] == 1.0
     assert hydrated[0]["problem_id"] == "taco:shared_problem_md5_aaaa"
     assert hydrated[1]["problem_id"] == "apps:test:99"
+
+
+def test_hydrate_ocr2_missing_diagnostics_and_cli_min_hit_rate() -> None:
+    raw_rows = [
+        {"dataset": "taco", "split": "train", "index": "1", "lang": "python", "question": "-"},
+        {"dataset": "taco", "split": "train", "index": "2", "lang": "python", "question": "-"},
+        {"dataset": "codeforces", "split": "test", "index": "99", "lang": "cpp", "question": "-"},
+    ]
+    lookup = {
+        ("taco", "train", "1"): "Compute the sum of an array of N integers in linear time.",
+        ("taco", "train", "2"): "Find the maximum element in a binary search tree.",
+    }
+    hydrated, stats = hydrate_ocr2_records(raw_rows, lookup, min_hit_rate=0.60)
+    assert len(hydrated) == 2
+    assert stats["dropped_placeholder"] == 1
+    assert stats["missing_by_dataset_split"] == {"codeforces:test": 1}
+
+    with pytest.raises(RuntimeError, match=r"codeforces:test"):
+        hydrate_ocr2_records(raw_rows, lookup, min_hit_rate=0.95)
+
+    args_default = parse_args([])
+    assert args_default.ocr2_min_hit_rate == pytest.approx(0.90)
+    args_custom = parse_args(["--ocr2-min-hit-rate", "0.92"])
+    assert args_custom.ocr2_min_hit_rate == pytest.approx(0.92)
 
 
 # ---------------------------------------------------------------------------
