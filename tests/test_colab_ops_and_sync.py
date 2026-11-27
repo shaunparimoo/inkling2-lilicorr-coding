@@ -128,14 +128,37 @@ def test_atomic_sync_file_to_drive(tmp_path: Path) -> None:
         atomic_sync_file_to_drive(tmp_path / "missing.bin", dest)
 
 
-def test_load_hf_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_load_hf_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("TEST_HF_TOKEN_VAR", "  dummy_token_for_unit_test_only  ")
-    tok = load_hf_token("TEST_HF_TOKEN_VAR")
+    tok = load_hf_token("TEST_HF_TOKEN_VAR", drive_root=tmp_path)
     assert tok == "dummy_token_for_unit_test_only"
 
     monkeypatch.delenv("TEST_HF_TOKEN_VAR", raising=False)
     with pytest.raises(RuntimeError, match="Missing Hugging Face token"):
-        load_hf_token("TEST_HF_TOKEN_VAR")
+        load_hf_token("TEST_HF_TOKEN_VAR", drive_root=tmp_path)
+
+
+def test_load_hf_token_drive_file_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("TEST_HF_TOKEN_FALLBACK", raising=False)
+    token_file = tmp_path / ".hf_token"
+    token_file.write_text("  unit_test_drive_fallback_token \n", encoding="utf-8")
+
+    # 1. Falls back to drive_root / ".hf_token" when env var is unset
+    tok = load_hf_token("TEST_HF_TOKEN_FALLBACK", drive_root=tmp_path)
+    assert tok == "unit_test_drive_fallback_token"
+    assert os.environ["TEST_HF_TOKEN_FALLBACK"] == "unit_test_drive_fallback_token"
+
+    # 2. Env var takes precedence over .hf_token file
+    monkeypatch.setenv("TEST_HF_TOKEN_FALLBACK", "env_override_token")
+    assert load_hf_token("TEST_HF_TOKEN_FALLBACK", drive_root=tmp_path) == "env_override_token"
+
+    # 3. Empty/whitespace-only .hf_token file is ignored and raises RuntimeError
+    monkeypatch.delenv("TEST_HF_TOKEN_FALLBACK", raising=False)
+    token_file.write_text("   \n\t  ", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Missing Hugging Face token"):
+        load_hf_token("TEST_HF_TOKEN_FALLBACK", drive_root=tmp_path)
 
 
 def test_assert_runtime_sku_cpu() -> None:

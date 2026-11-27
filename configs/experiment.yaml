@@ -27,10 +27,23 @@ paths:
 
 model:
   id: thinkingmachines/Inkling-2-Mini
-  architecture: Inkling2ForConditionalGeneration
+  # Verified live Stage 0: nested under config.text_config
+  architecture: Inkling2LoopForConditionalGeneration
   hidden_size: 2304
   vocab_size: 201024
   unpadded_vocab_size: 200058
+  eos_token_id: 200006               # <|content_model_end_sampling|>
+  pad_token_id: 199999               # <|endoftext|>
+  strips_prior_thinking_in_multiturn: true  # Verified from live chat_template.jinja
+  special_token_ids:
+    "<|message_user|>": 200000
+    "<|message_model|>": 200001
+    "<|message_system|>": 200002
+    "<|content_text|>": 200004
+    "<|content_model_end_sampling|>": 200006
+    "<|content_thinking|>": 200008
+    "<|end_message|>": 200010
+    "<|content_invoke_tool_json|>": 200049
   final_logit_softcapping: 30.0
   total_physical_layers: 24
   total_logical_visits: 48
@@ -184,7 +197,13 @@ training:
   projector_type: lilicorr
   dflash_block_size: 8
   target_layer_ids: [5, 23, 41, 48]
-  ce_weight: 0.25
+  dflash_loss_objective: decay
+  dflash_loss_decay_factor: 7.0
+  dflash_lilicorr_w_ce: 0.125
+  dflash_lilicorr_w_margin: 0.125
+  dflash_lilicorr_w_pen: 0.25
+  dflash_lilicorr_margin: 2.0
+  ce_weight: 0.125
   distractor_weight: 0.25
   hinge_loss_enabled: true
   chunked_lm_head_tokens: 1024

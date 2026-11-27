@@ -1,9 +1,14 @@
 # LiLiCorr / DFlash Speculative Decoding Training Config for thinkingmachines/Inkling-2-Mini
 # Reference: refined_experiment_plan.md (Sections 3, 4, 5, Stage 4)
 #
-# NOTE: Keys marked `# STAGE-0-VERIFY` must be confirmed against the cloned
-# `NVIDIA/Model-Optimizer` repository (e.g., `modelopt_recipes/general/speculative_decoding/lilicorr.yaml`
-# and `modelopt/torch/speculative/config.py`) during Stage 0 (`stage0_inspect.py`).
+# Live Stage 0 verified against:
+#   - thinkingmachines/Inkling-2-Mini (config.json, tokenizer, chat_template.jinja)
+#   - NVIDIA/Model-Optimizer/modelopt_recipes/general/speculative_decoding/lilicorr.yaml
+#
+# SERVING NOTE (Stage 5): Official ModelOpt `lilicorr.md` states the reranker's serving
+# path ships in SGLang (`sgl-project/sglang#37462`), NOT upstream vLLM. Stage 5 explicitly
+# ports `modeling_lilicorr.LiLiCorrModule`'s 2-layer lattice reranker + greedy left-to-right
+# path commitment into vLLM's DFlash/Inkling2 proposer.
 
 experiment:
   name: inkling2_mini_lilicorr_coding
@@ -13,7 +18,8 @@ experiment:
 
 target_model:
   model_name_or_path: thinkingmachines/Inkling-2-Mini
-  # STAGE-0-VERIFY: confirm AutoModelForMultimodalLM vs Inkling2ForConditionalGeneration loader class
+  # Verified live Stage 0: nested under config.text_config
+  architecture: Inkling2LoopForConditionalGeneration
   auto_model_class: AutoModelForMultimodalLM
   torch_dtype: bfloat16
   use_cache: false
@@ -24,22 +30,50 @@ target_model:
   hidden_size: 2304
   vocab_size: 201024
   unpadded_vocab_size: 200058
+  eos_token_id: 200006               # <|content_model_end_sampling|>
+  pad_token_id: 199999               # <|endoftext|>
+  strips_prior_thinking_in_multiturn: true  # Verified from live chat_template.jinja
+  special_token_ids:
+    "<|message_user|>": 200000
+    "<|message_model|>": 200001
+    "<|message_system|>": 200002
+    "<|content_text|>": 200004
+    "<|content_model_end_sampling|>": 200006
+    "<|content_thinking|>": 200008
+    "<|end_message|>": 200010
+    "<|content_invoke_tool_json|>": 200049
   final_logit_softcapping: 30.0
   # STAGE-0-VERIFY: confirm exact tap visit boundary alignment vs vLLM SupportsEagle3 in Gate G0.3
   tap_visits: [5, 23, 41, 48]
   target_layer_ids: [5, 23, 41, 48]
 
 drafter:
-  # STAGE-0-VERIFY: confirm exact ModelOpt DFlashConfig / lilicorr key names in NVIDIA/Model-Optimizer
+  # Verified against live NVIDIA/Model-Optimizer lilicorr.yaml (`margin` variant)
   speculative_method: dflash
   projector_type: lilicorr           # DFlash + 2-layer LiLiCorr lattice correlator (arXiv:2608.20530)
   dflash_block_size: 8               # Locked for k=7 (strict 1:1 parity with bundled DSpark)
   num_speculative_tokens: 7          # k <= dflash_block_size - 1
+  # STAGE-0-VERIFY: dflash_mask_token_id MUST be an unused valid token ID < 200058
+  # (must NOT overlap reserved special tokens 200000..200057 or padded vocab >= 200058;
+  # verify unused ID directly in the live Inkling-2-Mini tokenizer before Stage 4 launch).
+  dflash_mask_token_id: null
+  dflash_self_logit_distillation: false
+  dflash_fp32_master_weights: true
   hidden_size: 2304
   target_layer_ids: [5, 23, 41, 48]
-  num_draft_layers: 5                # STAGE-0-VERIFY: confirm default DFlash draft depth in lilicorr.yaml
+  num_draft_layers: 5
   correlator_num_layers: 2           # 2-layer LiLiCorr lattice correlator
-  correlator_top_k: 64               # STAGE-0-VERIFY: confirm lattice candidate top-K in lilicorr.yaml
+  correlator_top_k: 8                # Matches lilicorr_candidate_topk: 8
+  dflash_architecture_config:
+    projector_type: lilicorr
+    lilicorr_candidate_topk: 8
+    lilicorr_hidden_size: 1024
+    lilicorr_factor_dim: 1024
+    lilicorr_num_layers: 2
+    lilicorr_num_heads: 8
+    lilicorr_mlp_ratio: 2.0
+    lilicorr_logit_scale: 8.0
+    lilicorr_vector_eps: 1.0e-4
   share_embed_tokens: true           # Share frozen target embed_tokens
   share_lm_head: true                # Share frozen target lm_head (never save target weights in draft ckpt)
   init_from_scratch: true            # Do NOT warm-start from mtp.safetensors unless G0 confirms 1:1 schema
@@ -57,13 +91,22 @@ numerics:
   enforce_right_padding: true        # Causal conv1d leaks left-padding into real tokens
 
 loss:
-  # STAGE-0-VERIFY: confirm exact ModelOpt loss weight key names in lilicorr.yaml
-  kl_loss_type: decay                # STAGE-0-VERIFY: "decay" vs "dpace" per ModelOpt lilicorr.yaml
+  # Verified exact ModelOpt lilicorr.yaml schema (`margin` variant with hinge enabled).
+  # Reference `base` variant (hinge disabled):
+  #   dflash_lilicorr_w_ce: 0.25, dflash_lilicorr_w_margin: 0.0, dflash_lilicorr_w_pen: 0.25
+  dflash_loss_objective: decay
+  dflash_loss_decay_factor: 7.0      # Note: tune or verify for dflash_block_size=8 vs 16
+  dflash_lilicorr_w_ce: 0.125
+  dflash_lilicorr_w_margin: 0.125
+  dflash_lilicorr_w_pen: 0.25
+  dflash_lilicorr_margin: 2.0
+  # Legacy aliases kept in sync for train_lilicorr.py local harness
+  kl_loss_type: decay
   kl_weight: 1.0
-  ce_weight: 0.25
+  ce_weight: 0.125
   distractor_weight: 0.25
   hinge_loss: true
-  hinge_margin: 1.0                  # STAGE-0-VERIFY: confirm default hinge margin in ModelOpt
+  hinge_margin: 2.0
   chunk_size: 1024                   # Chunked lm_head + FP32 soft-cap + KL (< 3.5 GB hard VRAM cap)
   anchor_positions_per_seq: 512      # Slice hidden states to sampled assistant anchors BEFORE lm_head
   mask_prompt_tokens: true           # Loss masked to -100 on user/system prompt tokens

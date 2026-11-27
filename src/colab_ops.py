@@ -87,29 +87,52 @@ def configure_arch_caches(work_root: Path = LOCAL_WORK) -> dict[str, str]:
     return env_updates
 
 
-def load_hf_token(secret_name: str = "HF_TOKEN") -> str:
-    """Load the Hugging Face token from environment variables or Google Colab Secrets.
+def load_hf_token(secret_name: str = "HF_TOKEN", drive_root: Path = DRIVE_ROOT) -> str:
+    """Load the Hugging Face token safely across local, Colab Pro+, and colab-mcp.
 
-    Never hardcodes credentials. Checks ``os.environ.get(secret_name)`` first, then
-    falls back to ``google.colab.userdata.get(secret_name)`` when running inside Colab.
+    Never hardcodes credentials. Lookup order:
+      1. ``os.environ.get(secret_name)``
+      2. Private Drive file ``Path(drive_root) / ".hf_token"`` (if present and non-empty).
+         Required under ``colab-mcp``, where ``google.colab.userdata.get(...)`` raises
+         ``TimeoutException`` because Colab Secrets require interactive UI.
+      3. ``google.colab.userdata.get(secret_name)`` (catching all exceptions including
+         ``TimeoutException``).
+
     Raises ``RuntimeError`` if no non-empty token is found.
     """
     token = os.environ.get(secret_name)
+    if token and token.strip():
+        token = token.strip()
+        os.environ[secret_name] = token
+        return token
+
+    token = None
+    token_file = Path(drive_root) / ".hf_token"
+    try:
+        if token_file.is_file():
+            file_token = token_file.read_text(encoding="utf-8").strip()
+            if file_token:
+                token = file_token
+    except OSError:
+        token = None
+
     if not token:
         try:
             from google.colab import userdata  # type: ignore[import-not-found]
 
-            token = userdata.get(secret_name)
+            raw = userdata.get(secret_name)
+            if raw and str(raw).strip():
+                token = str(raw).strip()
         except Exception:
             token = None
 
-    if not token or not token.strip():
+    if not token:
         raise RuntimeError(
-            f"Missing Hugging Face token '{secret_name}'. Set it in Google Colab "
-            f"Secrets ('{secret_name}') or export {secret_name} in the environment."
+            f"Missing Hugging Face token '{secret_name}'. Export {secret_name} in the "
+            f"environment, place it in '{token_file}', or configure Google Colab "
+            f"Secrets ('{secret_name}')."
         )
 
-    token = token.strip()
     os.environ[secret_name] = token
     return token
 
