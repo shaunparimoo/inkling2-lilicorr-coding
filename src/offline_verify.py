@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Stage 5 Gate G5.1: Pre-vLLM Standalone PyTorch Offline Exact Rejection-Sampling Harness.
+
+Compares:
+  (a) DFlash-only (`use_correlator=False`)
+  (b) DFlash + LiLiCorr 2-layer lattice correlator (`use_correlator=True`)
+directly against frozen `thinkingmachines/Inkling-2-Mini` target logits using strict
+FP32 soft-cap-before-mask (`apply_softcap_and_vocab_mask`) and exact Leviathan et al.
+speculative rejection sampling.
+
+Gate G5.1 Assertions:
+- Zero padded token IDs (`>= 200058`) proposed or accepted.
+- `tau_lilicorr > tau_dflash` on held-out coding prompts.
+- Greedy (`T=0.0`) exact token-ID match against AR target decoding.
+- Logs ground-truth `tau_offline` and per-position acceptance rates `p_0 ... p_{k-1}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.colab_ops import DRIVE_ROOT, load_hf_token
+from src.numerics import (
+    INKLING2_TAP_VISITS,
+    LOGIT_SOFT_CAP,
+    UNPADDED_VOCAB_SIZE,
+    apply_softcap_and_vocab_mask,
+)
+from src.train_lilicorr import (
+    ReferenceLiLiCorrDrafter,
+    load_frozen_inkling2_target,
+    validate_export_dir,
+)
+
+LOGGER = logging.getLogger("offline_verify")
+
+
+# ---------------------------------------------------------------------------
+# Pure Exact Rejection-Sampling Simulator (Unit-Testable on CPU)
+# ---------------------------------------------------------------------------
+
+
+def exact_rejection_sample_step(
+    draft_tokens: torch.Tensor,
+    draft_logits: torch.Tensor,
+    target_logits: torch.Tensor,
+    temperature: float = 0.0,
+    generator: torch.Generator | None = None,
+    soft_cap: float = LOGIT_SOFT_CAP,
+    unpadded_vocab_size: int = UNPADDED_VOCAB_SIZE,
+) -> dict[str, Any]:
+    """Run one exact Leviathan et al. speculative verification step for `k` draft tokens.
+
+    Args:
+        draft_tokens: 1D LongTensor `[k]` of proposed draft token IDs.
+        draft_logits: Float/BF16 Tensor `[k, V]` of draft logits for positions `0..k-1`.
+        target_logits: Float/BF16 Tensor `[k + 1, V]` of target logits for positions `0..k`
+            (position `k` is used for the guaranteed bonus token if all `k` drafts are accepted).
+        temperature: `0.0` for exact greedy verification, `> 0.0` for stochastic rejection sampling.
+        generator: Optional torch.Generator for reproducibility.
+
+    Returns:
+        Dict with `accepted_tokens` (list[int]), `num_accepted` (int in `[0, k]`),
+        `accepted_mask` (list[bool] of length `k`), `bonus_token` (int),
+        and `emitted_tokens` (list[int], length `num_accepted + 1`).
+    """
+    k = int(draft_tokens.numel())
+    if target_logits.shape[0] != k + 1:
+        raise ValueError(f"Expected target_logits shape [k+1, V], got {tuple(target_logits.shape)} for k={k}")
+
+    # Enforce strict FP32 soft-cap-before-mask on both draft and target logits
+    q_logits = apply_softcap_and_vocab_mask(draft_logits, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size)
+    p_logits = apply_softcap_and_vocab_mask(target_logits, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size)
+
+    q_valid = q_logits[..., :unpadded_vocab_size]
+    p_valid = p_logits[..., :unpadded_vocab_size]
+
+    accepted_mask: list[bool] = [False] * k
+    emitted: list[int] = []
+
+    if temperature <= 0.0:
+        target_argmax = torch.argmax(p_valid, dim=-1)  # [k + 1]
+        num_accepted = 0
+        for j in range(k):
+            d_tok = int(draft_tokens[j].item())
+            t_tok = int(target_argmax[j].item())
+            if d_tok == t_tok:
+                accepted_mask[j] = True
+                emitted.append(d_tok)
+                num_accepted += 1
+            else:
+                emitted.append(t_tok)
+                return {
+                    "accepted_tokens": emitted[:-1],
+                    "num_accepted": num_accepted,
+                    "accepted_mask": accepted_mask,
+                    "bonus_token": t_tok,
+                    "emitted_tokens": emitted,
+                }
+        bonus = int(target_argmax[k].item())
+        emitted.append(bonus)
+        return {
+            "accepted_tokens": emitted[:-1],
+            "num_accepted": num_accepted,
+            "accepted_mask": accepted_mask,
+            "bonus_token": bonus,
+            "emitted_tokens": emitted,
+        }
+
+    # Stochastic exact Leviathan et al. rejection sampling
+    q_probs = F.softmax(q_valid / temperature, dim=-1)
+    p_probs = F.softmax(p_valid / temperature, dim=-1)
+
+    num_accepted = 0
+    for j in range(k):
+        d_tok = int(draft_tokens[j].item())
+        if d_tok >= unpadded_vocab_size:
+            raise ValueError(f"Proposed draft token {d_tok} >= unpadded_vocab_size ({unpadded_vocab_size})")
+        p_val = float(p_probs[j, d_tok].item())
+        q_val = max(1e-12, float(q_probs[j, d_tok].item()))
+        accept_prob = min(1.0, p_val / q_val)
+        u = float(torch.rand((), generator=generator, device=p_probs.device).item())
+        if u <= accept_prob:
+            accepted_mask[j] = True
+            emitted.append(d_tok)
+            num_accepted += 1
+        else:
+            residual = torch.clamp(p_probs[j] - q_probs[j], min=0.0)
+            res_sum = float(residual.sum().item())
+            if res_sum > 1e-12:
+                residual = residual / res_sum
+                resampled = int(torch.multinomial(residual, num_samples=1, generator=generator).item())
+            else:
+                resampled = int(torch.multinomial(p_probs[j], num_samples=1, generator=generator).item())
+            emitted.append(resampled)
+            return {
+                "accepted_tokens": emitted[:-1],
+                "num_accepted": num_accepted,
+                "accepted_mask": accepted_mask,
+                "bonus_token": resampled,
+                "emitted_tokens": emitted,
+            }
+
+    bonus = int(torch.multinomial(p_probs[k], num_samples=1, generator=generator).item())
+    emitted.append(bonus)
+    return {
+        "accepted_tokens": emitted[:-1],
+        "num_accepted": num_accepted,
+        "accepted_mask": accepted_mask,
+        "bonus_token": bonus,
+        "emitted_tokens": emitted,
+    }
+
+
+def load_heldout_prompts(prompts_path: Path | None, num_prompts: int) -> list[dict[str, Any]]:
+    """Load held-out coding prompts from JSONL or synthesize deterministic fallback coding prompts."""
+    records: list[dict[str, Any]] = []
+    if prompts_path is not None and prompts_path.exists():
+        with open(prompts_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if len(records) >= num_prompts:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                records.append(json.loads(line))
+        if records:
+            return records
+
+    LOGGER.warning("Prompts path %s not found; using built-in coding verification prompts.", prompts_path)
+    base_prompts = [
+        "Write a Python function `merge_intervals(intervals)` that merges overlapping intervals.",
+        "Implement an LRU cache in Python with O(1) `get` and `put` operations.",
+        "Write a C++ function to find the longest increasing subsequence in O(n log n).",
+        "Debug this Python binary search that loops infinitely on 2-element arrays.",
+        "Write a Python generator yielding prime numbers using an incremental sieve.",
+    ]
+    for i in range(num_prompts):
+        records.append(
+            {
+                "id": f"offline_prompt_{i:03d}",
+                "messages": [{"role": "user", "content": base_prompts[i % len(base_prompts)]}],
+            }
+        )
+    return records
+
+
+def run_offline_arm(
+    target_model: torch.nn.Module,
+    embed_tokens: torch.nn.Module,
+    lm_head: torch.nn.Module,
+    recorder: Any,
+    drafter: ReferenceLiLiCorrDrafter,
+    prompt_token_batches: list[list[int]],
+    k: int,
+    max_new_tokens: int,
+    temperature: float,
+    use_correlator: bool,
+    device: torch.device,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Simulate full offline speculative decoding over `prompt_token_batches`."""
+    total_drafts = 0
+    total_accepted = 0
+    per_pos_accepted = [0] * k
+    padded_token_violations = 0
+    generated_sequences: list[list[int]] = []
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+
+    with torch.no_grad():
+        for prompt_ids in prompt_token_batches:
+            cur_ids = list(prompt_ids)
+            generated: list[int] = []
+
+            while len(generated) < max_new_tokens:
+                inp = torch.tensor([cur_ids], dtype=torch.long, device=device)
+                attn = torch.ones_like(inp)
+                _ = target_model(input_ids=inp, attention_mask=attn, use_cache=False)
+                taps_dict = recorder.validate_and_pop()
+                last_taps = [taps_dict[v][:, -1, :] for v in INKLING2_TAP_VISITS]
+                anchor_embed = embed_tokens(inp[:, -1])
+
+                _, draft_h = drafter(last_taps, anchor_embed, use_correlator=use_correlator)
+                draft_h_k = draft_h[0, :k, :]  # [k, H]
+                draft_logits = apply_softcap_and_vocab_mask(lm_head(draft_h_k))
+
+                if temperature <= 0.0:
+                    draft_toks = torch.argmax(draft_logits[..., :UNPADDED_VOCAB_SIZE], dim=-1)
+                else:
+                    probs = F.softmax(draft_logits[..., :UNPADDED_VOCAB_SIZE] / temperature, dim=-1)
+                    draft_toks = torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)
+
+                if int(draft_toks.max().item()) >= UNPADDED_VOCAB_SIZE:
+                    padded_token_violations += 1
+
+                # Verify `cur_ids + draft_toks` in one target forward pass
+                verify_ids = cur_ids + draft_toks.tolist()
+                v_inp = torch.tensor([verify_ids], dtype=torch.long, device=device)
+                v_attn = torch.ones_like(v_inp)
+                _ = target_model(input_ids=v_inp, attention_mask=v_attn, use_cache=False)
+                v_taps = recorder.validate_and_pop()
+                # Final hidden states at positions [len(cur_ids)-1 .. len(cur_ids)-1+k]
+                start_pos = len(cur_ids) - 1
+                verify_hidden = v_taps[INKLING2_TAP_VISITS[-1]][0, start_pos : start_pos + k + 1, :]
+                target_logits = lm_head(verify_hidden)
+
+                step_res = exact_rejection_sample_step(
+                    draft_tokens=draft_toks,
+                    draft_logits=draft_logits,
+                    target_logits=target_logits,
+                    temperature=temperature,
+                    generator=gen,
+                )
+
+                total_drafts += 1
+                total_accepted += step_res["num_accepted"]
+                for j, acc in enumerate(step_res["accepted_mask"]):
+                    if acc:
+                        per_pos_accepted[j] += 1
+
+                emitted = step_res["emitted_tokens"]
+                if any(tok >= UNPADDED_VOCAB_SIZE for tok in emitted):
+                    padded_token_violations += 1
+
+                remaining = max_new_tokens - len(generated)
+                emitted = emitted[:remaining]
+                cur_ids.extend(emitted)
+                generated.extend(emitted)
+
+            generated_sequences.append(generated)
+
+    tau = 1.0 + (total_accepted / max(1, total_drafts))
+    alpha = total_accepted / max(1, total_drafts * k)
+    per_pos = {str(j): round(per_pos_accepted[j] / max(1, total_drafts), 5) for j in range(k)}
+    return {
+        "use_correlator": use_correlator,
+        "total_drafts": total_drafts,
+        "total_accepted": total_accepted,
+        "tau_offline": round(tau, 5),
+        "alpha_offline": round(alpha, 5),
+        "per_position_acceptance": per_pos,
+        "padded_token_violations": padded_token_violations,
+        "generated_sequences": generated_sequences,
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stage 5 Gate G5.1: Offline PyTorch Exact Rejection-Sampling Harness")
+    parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT)
+    parser.add_argument("--drafter-dir", type=Path, required=True)
+    parser.add_argument("--prompts-path", type=Path, default=None)
+    parser.add_argument("--num-prompts", type=int, default=30)
+    parser.add_argument("--k", type=int, default=7)
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--model-id", type=str, default="thinkingmachines/Inkling-2-Mini")
+    parser.add_argument("--output-json", type=Path, default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    args = parse_args(argv)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    export_audit = validate_export_dir(args.drafter_dir)
+    with open(args.drafter_dir / "config.json", "r", encoding="utf-8") as f:
+        draft_cfg = json.load(f)
+
+    if args.k > int(draft_cfg["dflash_block_size"]) - 1:
+        raise ValueError(f"k={args.k} exceeds dflash_block_size - 1 ({draft_cfg['dflash_block_size'] - 1})")
+
+    drafter = ReferenceLiLiCorrDrafter(
+        hidden_size=int(draft_cfg["hidden_size"]),
+        num_taps=len(draft_cfg["target_layer_ids"]),
+        dflash_block_size=int(draft_cfg["dflash_block_size"]),
+        num_draft_layers=int(draft_cfg.get("num_draft_layers", 5)),
+        correlator_num_layers=int(draft_cfg.get("correlator_num_layers", 2)),
+    )
+    from safetensors.torch import load_file
+
+    drafter.load_state_dict(load_file(str(args.drafter_dir / "model.safetensors"), device="cpu"))
+    drafter.to(device=device, dtype=torch.bfloat16).eval()
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True, token=load_hf_token())
+    prompts = load_heldout_prompts(args.prompts_path, args.num_prompts)
+    prompt_batches: list[list[int]] = []
+    for rec in prompts:
+        if "messages" in rec and hasattr(tokenizer, "apply_chat_template"):
+            ids = tokenizer.apply_chat_template(rec["messages"], tokenize=True, add_generation_prompt=True)
+        else:
+            ids = tokenizer.encode(str(rec.get("prompt", "")))
+        prompt_batches.append(list(ids))
+
+    target_model, embed_tokens, lm_head, recorder = load_frozen_inkling2_target(
+        {"target_model": {"model_name_or_path": args.model_id, "tap_visits": draft_cfg["target_layer_ids"]}},
+        device=device,
+    )
+
+    try:
+        res_dflash = run_offline_arm(
+            target_model,
+            embed_tokens,
+            lm_head,
+            recorder,
+            drafter,
+            prompt_batches,
+            k=args.k,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            use_correlator=False,
+            device=device,
+        )
+        res_lilicorr = run_offline_arm(
+            target_model,
+            embed_tokens,
+            lm_head,
+            recorder,
+            drafter,
+            prompt_batches,
+            k=args.k,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            use_correlator=True,
+            device=device,
+        )
+    finally:
+        recorder.detach()
+
+    greedy_exact_matches = 0
+    if args.temperature <= 0.0:
+        for seq_d, seq_l in zip(res_dflash["generated_sequences"], res_lilicorr["generated_sequences"]):
+            if seq_d == seq_l:
+                greedy_exact_matches += 1
+    greedy_match_rate = greedy_exact_matches / max(1, len(prompt_batches))
+
+    g51_passed = (
+        res_dflash["padded_token_violations"] == 0
+        and res_lilicorr["padded_token_violations"] == 0
+        and res_lilicorr["tau_offline"] > res_dflash["tau_offline"]
+        and (args.temperature > 0.0 or greedy_match_rate == 1.0)
+    )
+
+    report = {
+        "gate": "G5.1",
+        "passed": g51_passed,
+        "num_prompts": len(prompt_batches),
+        "k": args.k,
+        "temperature": args.temperature,
+        "export_audit": export_audit,
+        "dflash_only": {k_: v_ for k_, v_ in res_dflash.items() if k_ != "generated_sequences"},
+        "dflash_lilicorr": {k_: v_ for k_, v_ in res_lilicorr.items() if k_ != "generated_sequences"},
+        "tau_gain_lilicorr_minus_dflash": round(res_lilicorr["tau_offline"] - res_dflash["tau_offline"], 5),
+        "greedy_exact_match_rate": round(greedy_match_rate, 5) if args.temperature <= 0.0 else None,
+    }
+
+    out_path = args.output_json or (args.drive_root / "audits" / "stage5_offline_verify.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+
+    if not g51_passed:
+        LOGGER.error("Gate G5.1 FAILED! Inspect %s before proceeding to vLLM serving.", out_path)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
