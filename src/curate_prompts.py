@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Stage 1 CPU prompt curation, OpenCodeReasoning-2 hydration, dedup & decontamination.
+
+Implements the locked Stage 1 blend and Gate G1.1 zero-contamination checks:
+  - 35% nvidia/Nemotron-Post-Training-Dataset-v2 (config="SFT", split="code", gated via HF_TOKEN)
+  - 20% nvidia/OpenCodeReasoning-2 (~10K python + ~10K cpp, unique problems <= 34,799,
+        with external upstream question hydration & cross-split dedup)
+  - 25% ise-uiuc/Magicoder-OSS-Instruct-75K
+  - 20% multi-turn coding/debugging: m-a-p/Code-Feedback + multi-turn rows from Nemotron-v2 code
+
+Exposes pure, network-free functions (`normalize_prompt`, `extract_ngrams`,
+`build_contamination_index`, `check_contaminated`, `deduplicate_records`,
+`hydrate_ocr2_records`) so unit tests can import and test them directly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.colab_ops import (
+    DRIVE_ROOT,
+    LOCAL_LOGS,
+    LOCAL_WORK,
+    atomic_sync_file_to_drive,
+    load_hf_token,
+    write_heartbeat,
+)
+
+try:
+    from datasketch import MinHash as _DatasketchMinHash
+    from datasketch import MinHashLSH as _DatasketchMinHashLSH
+
+    _HAS_DATASKETCH = True
+except ImportError:
+    _HAS_DATASKETCH = False
+
+OCR2_MAX_UNIQUE_PROBLEMS = 34_799
+
+_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n?|```")
+_LATEX_BOILERPLATE_RE = re.compile(r"\\(?:text|mathbf|mathrm|textit|textbf|emph)\{([^}]*)\}")
+_WRAPPER_PREFIX_RE = re.compile(
+    r"^(?:you are an expert[^\n]*\n+|please solve the following[^\n]*:\s*|problem statement:\s*|question:\s*)",
+    flags=re.IGNORECASE,
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+# ---------------------------------------------------------------------------
+# Reusable Pure Functions (importable by unit tests without network access)
+# ---------------------------------------------------------------------------
+
+
+def normalize_prompt(text: str) -> str:
+    """Canonical normalization: NFKC, strip fences/LaTeX boilerplate/wrappers, lowercase, collapse ws."""
+    if not text:
+        return ""
+    s = unicodedata.normalize("NFKC", str(text))
+    s = _FENCE_RE.sub(" ", s)
+    s = _LATEX_BOILERPLATE_RE.sub(r" \1 ", s)
+    s = _WRAPPER_PREFIX_RE.sub("", s.strip())
+    s = s.lower()
+    s = _WHITESPACE_RE.sub(" ", s).strip()
+    return s
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def extract_ngrams(text: str, n: int = 13) -> set[str]:
+    """Extract normalized word n-grams of length `n` (default 13)."""
+    norm = normalize_prompt(text)
+    words = norm.split()
+    if len(words) < n:
+        return set()
+    return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
+def _shingles_for_minhash(norm_text: str, word_k: int = 5, char_k: int = 13) -> set[str]:
+    words = norm_text.split()
+    shingles: set[str] = set()
+    if len(words) >= word_k:
+        shingles.update(" ".join(words[i : i + word_k]) for i in range(len(words) - word_k + 1))
+    elif words:
+        shingles.add(" ".join(words))
+    if len(norm_text) >= char_k:
+        # Sample character shingles with stride 3 to keep memory bounded
+        shingles.update(norm_text[i : i + char_k] for i in range(0, len(norm_text) - char_k + 1, 3))
+    elif norm_text:
+        shingles.add(norm_text)
+    return shingles
+
+
+def _compute_minhash(shingles: set[str], num_perm: int = 128) -> Any:
+    """Build a MinHash signature (datasketch if installed, else deterministic pure-Python fallback)."""
+    if _HAS_DATASKETCH:
+        mh = _DatasketchMinHash(num_perm=num_perm)
+        for sh in shingles:
+            mh.update(sh.encode("utf-8"))
+        return mh
+    # Deterministic pure-Python fallback: store raw shingles for exact Jaccard
+    return frozenset(shingles)
+
+
+def _jaccard_from_sigs(sig_a: Any, sig_b: Any) -> float:
+    if _HAS_DATASKETCH:
+        return float(sig_a.jaccard(sig_b))
+    if not sig_a or not sig_b:
+        return 0.0
+    inter = len(sig_a & sig_b)
+    union = len(sig_a | sig_b)
+    return inter / union if union else 0.0
+
+
+def build_contamination_index(
+    eval_texts: Iterable[str],
+    ngram_size: int = 13,
+    num_perm: int = 128,
+    jaccard_threshold: float = 0.70,
+    titles_or_entrypoints: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Build exact-hash, n-gram, MinHash LSH, and title/entrypoint contamination index."""
+    exact_hashes: set[str] = set()
+    ngram_set: set[str] = set()
+    short_ngram_set: set[str] = set()  # 10-gram backup per Stage 1 spec
+    lsh = _DatasketchMinHashLSH(threshold=jaccard_threshold, num_perm=num_perm) if _HAS_DATASKETCH else None
+    fallback_sigs: list[tuple[str, frozenset[str]]] = []
+    lsh_sigs: dict[str, Any] = {}
+
+    for idx, raw in enumerate(eval_texts):
+        norm = normalize_prompt(raw)
+        if not norm:
+            continue
+        exact_hashes.add(_sha256_text(norm))
+        ngram_set.update(extract_ngrams(norm, n=ngram_size))
+        if ngram_size > 10:
+            short_ngram_set.update(extract_ngrams(norm, n=10))
+        shingles = _shingles_for_minhash(norm)
+        sig = _compute_minhash(shingles, num_perm=num_perm)
+        key = f"eval_{idx}"
+        if lsh is not None:
+            lsh.insert(key, sig)
+            lsh_sigs[key] = sig
+        else:
+            fallback_sigs.append((key, sig))
+
+    clean_markers: set[str] = set()
+    if titles_or_entrypoints:
+        for item in titles_or_entrypoints:
+            norm_m = normalize_prompt(item)
+            if not norm_m:
+                continue
+            # Keep non-generic titles (>= 3 words) or function signatures (`def foo(`)
+            if len(norm_m.split()) >= 3 or norm_m.startswith("def "):
+                clean_markers.add(norm_m)
+
+    return {
+        "exact_hashes": exact_hashes,
+        "ngrams": ngram_set,
+        "short_ngrams": short_ngram_set,
+        "ngram_size": ngram_size,
+        "num_perm": num_perm,
+        "jaccard_threshold": jaccard_threshold,
+        "lsh": lsh,
+        "lsh_sigs": lsh_sigs,
+        "fallback_sigs": fallback_sigs,
+        "markers": clean_markers,
+    }
+
+
+def check_contaminated(text: str, index: dict[str, Any]) -> tuple[bool, str | None]:
+    """Check a candidate text against the contamination index. Returns (is_hit, reason)."""
+    norm = normalize_prompt(text)
+    if not norm:
+        return False, None
+
+    if _sha256_text(norm) in index["exact_hashes"]:
+        return True, "exact_hash"
+
+    n = int(index.get("ngram_size", 13))
+    cand_ngrams = extract_ngrams(norm, n=n)
+    if cand_ngrams and not cand_ngrams.isdisjoint(index["ngrams"]):
+        return True, f"{n}gram_overlap"
+
+    if index.get("short_ngrams"):
+        cand_10 = extract_ngrams(norm, n=10)
+        if cand_10 and not cand_10.isdisjoint(index["short_ngrams"]):
+            return True, "10gram_overlap"
+
+    for marker in index.get("markers", ()):
+        if marker in norm:
+            return True, "title_or_entrypoint_match"
+
+    shingles = _shingles_for_minhash(norm)
+    sig = _compute_minhash(shingles, num_perm=int(index.get("num_perm", 128)))
+    threshold = float(index.get("jaccard_threshold", 0.70))
+
+    if index.get("lsh") is not None:
+        candidates = index["lsh"].query(sig)
+        for key in candidates:
+            if _jaccard_from_sigs(sig, index["lsh_sigs"][key]) >= threshold:
+                return True, f"minhash_lsh>={threshold:.2f}"
+    else:
+        for _key, eval_sig in index.get("fallback_sigs", ()):
+            if _jaccard_from_sigs(sig, eval_sig) >= threshold:
+                return True, f"minhash_jaccard>={threshold:.2f}"
+
+    return False, None
+
+
+def _record_user_text(record: dict[str, Any]) -> tuple[str, str]:
+    """Return (turn1_text, full_concatenated_user_text) from a unified prompt record."""
+    msgs = record.get("messages", [])
+    user_texts = [str(m.get("content", "")) for m in msgs if m.get("role") == "user"]
+    turn1 = user_texts[0] if user_texts else ""
+    full = "\n\n".join(user_texts)
+    return turn1, full
+
+
+def deduplicate_records(
+    records: list[dict[str, Any]],
+    jaccard_threshold: float = 0.85,
+    num_perm: int = 128,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Pre-sampling exact-SHA256 + problem_id + MinHash LSH (Jaccard >= 0.85) dedup."""
+    seen_exact: set[str] = set()
+    seen_problem_ids: set[str] = set()
+    lsh = _DatasketchMinHashLSH(threshold=jaccard_threshold, num_perm=num_perm) if _HAS_DATASKETCH else None
+    lsh_sigs: dict[str, Any] = {}
+    fallback_sigs: list[frozenset[str]] = []
+
+    kept: list[dict[str, Any]] = []
+    stats = {
+        "input_count": len(records),
+        "dropped_empty": 0,
+        "dropped_problem_id": 0,
+        "dropped_exact": 0,
+        "dropped_minhash": 0,
+        "kept_count": 0,
+    }
+
+    for idx, rec in enumerate(records):
+        turn1, full = _record_user_text(rec)
+        norm_t1 = normalize_prompt(turn1)
+        norm_full = normalize_prompt(full)
+        if not norm_t1:
+            stats["dropped_empty"] += 1
+            continue
+
+        pid = rec.get("problem_id")
+        if pid is not None:
+            pid_key = str(pid).strip()
+            if pid_key in seen_problem_ids:
+                stats["dropped_problem_id"] += 1
+                continue
+        else:
+            pid_key = None
+
+        h_t1 = _sha256_text(norm_t1)
+        h_full = _sha256_text(norm_full)
+        if h_t1 in seen_exact or h_full in seen_exact:
+            stats["dropped_exact"] += 1
+            continue
+
+        shingles = _shingles_for_minhash(norm_full)
+        sig = _compute_minhash(shingles, num_perm=num_perm)
+        is_near_dup = False
+        if lsh is not None:
+            for key in lsh.query(sig):
+                if _jaccard_from_sigs(sig, lsh_sigs[key]) >= jaccard_threshold:
+                    is_near_dup = True
+                    break
+            if not is_near_dup:
+                key = f"rec_{idx}"
+                lsh.insert(key, sig)
+                lsh_sigs[key] = sig
+        else:
+            for prev_sig in fallback_sigs:
+                if _jaccard_from_sigs(sig, prev_sig) >= jaccard_threshold:
+                    is_near_dup = True
+                    break
+            if not is_near_dup:
+                fallback_sigs.append(sig)
+
+        if is_near_dup:
+            stats["dropped_minhash"] += 1
+            continue
+
+        seen_exact.add(h_t1)
+        seen_exact.add(h_full)
+        if pid_key is not None:
+            seen_problem_ids.add(pid_key)
+        kept.append(rec)
+
+    stats["kept_count"] = len(kept)
+    return kept, stats
+
+
+def _is_placeholder_question(text: str | None) -> bool:
+    if text is None:
+        return True
+    s = str(text).strip()
+    return len(s) < 15 or s in {"-", "N/A", "n/a", "none", "null", "?"}
+
+
+def hydrate_ocr2_records(
+    raw_rows: Iterable[dict[str, Any]],
+    upstream_lookup: dict[tuple[str, str], str],
+    min_hit_rate: float = 0.95,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Hydrate OpenCodeReasoning-2 rows via (dataset, id), enforcing <=34,799 unique problems & 0 cross-split dups."""
+    hydrated: list[dict[str, Any]] = []
+    seen_problem_ids: set[str] = set()
+    total_seen = 0
+    resolved_count = 0
+    dropped_placeholder = 0
+    dropped_dup_pid = 0
+
+    for idx, row in enumerate(raw_rows):
+        total_seen += 1
+        lang = str(row.get("lang") or row.get("split") or "python").lower()
+        dataset_name = str(row.get("dataset") or row.get("source") or "").strip().lower()
+        raw_id = str(row.get("id") or row.get("question_id") or "").strip()
+        problem_key = f"{dataset_name}:{raw_id}" if (dataset_name or raw_id) else f"row_{idx}"
+
+        q_text = row.get("question") or row.get("input") or ""
+        if _is_placeholder_question(q_text):
+            q_text = upstream_lookup.get((dataset_name, raw_id), "")
+            if _is_placeholder_question(q_text):
+                # Try id-only fallback key
+                q_text = upstream_lookup.get(("", raw_id), "")
+
+        if _is_placeholder_question(q_text):
+            dropped_placeholder += 1
+            continue
+
+        resolved_count += 1
+        if problem_key in seen_problem_ids:
+            dropped_dup_pid += 1
+            continue
+        seen_problem_ids.add(problem_key)
+
+        lang_label = "C++" if lang in ("cpp", "c++") else "Python"
+        content = f"Solve the following competitive programming problem in {lang_label}.\n\n{str(q_text).strip()}"
+        hydrated.append(
+            {
+                "id": f"ocr2_{lang}_{len(hydrated):06d}",
+                "source": "opencodereasoning2",
+                "lang": "cpp" if lang in ("cpp", "c++") else "python",
+                "problem_id": problem_key,
+                "num_turns": 1,
+                "messages": [{"role": "user", "content": content}],
+            }
+        )
+
+    hit_rate = (resolved_count / total_seen) if total_seen > 0 else 0.0
+    stats = {
+        "total_seen": total_seen,
+        "resolved_count": resolved_count,
+        "hit_rate": round(hit_rate, 4),
+        "unique_problems": len(seen_problem_ids),
+        "dropped_placeholder": dropped_placeholder,
+        "dropped_cross_split_dup_pid": dropped_dup_pid,
+    }
+    if total_seen > 0 and hit_rate < min_hit_rate:
+        raise RuntimeError(
+            f"OpenCodeReasoning-2 hydration hit rate {hit_rate:.2%} < required {min_hit_rate:.0%}. "
+            "Pass --ocr2-hydration-script or pre-hydrated cache."
+        )
+    if len(seen_problem_ids) > OCR2_MAX_UNIQUE_PROBLEMS:
+        raise RuntimeError(
+            f"OpenCodeReasoning-2 unique problems {len(seen_problem_ids)} exceeded cap {OCR2_MAX_UNIQUE_PROBLEMS}."
+        )
+    return hydrated, stats
+
+
+# ---------------------------------------------------------------------------
+# Dataset Loaders (HuggingFace + External OCR-2 Hydration)
+# ---------------------------------------------------------------------------
+
+
+def _extract_user_only_messages(raw_messages: Any) -> list[dict[str, str]]:
+    """Keep strictly user turns; discard all assistant and system turns."""
+    out: list[dict[str, str]] = []
+    if not isinstance(raw_messages, list):
+        return out
+    for msg in raw_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or msg.get("from") or "").strip().lower()
+        content = str(msg.get("content") or msg.get("value") or "").strip()
+        if role in ("user", "human") and content:
+            out.append({"role": "user", "content": content})
+    return out
+
+
+def _load_eval_contamination_corpus(hf_token: str | None, dry_run: bool = False) -> tuple[list[str], list[str], dict[str, int]]:
+    """Load HumanEval+, MBPP+, and LiveCodeBench release_v6 texts for hard decontamination."""
+    from datasets import load_dataset
+
+    eval_texts: list[str] = []
+    markers: list[str] = []
+    counts: dict[str, int] = {}
+
+    if dry_run:
+        return eval_texts, markers, {"dry_run": 0}
+
+    # HumanEval+
+    he = load_dataset("evalplus/humanevalplus", split="test", token=hf_token)
+    for row in he:
+        if row.get("prompt"):
+            eval_texts.append(str(row["prompt"]))
+        if row.get("entry_point"):
+            markers.append(f"def {row['entry_point']}(")
+    counts["humanevalplus"] = len(he)
+
+    # MBPP+
+    mbpp = load_dataset("evalplus/mbppplus", split="test", token=hf_token)
+    for row in mbpp:
+        parts = [str(row.get("prompt", ""))]
+        if row.get("test_list"):
+            parts.extend(str(t) for t in row["test_list"])
+        eval_texts.append("\n".join(parts))
+    counts["mbppplus"] = len(mbpp)
+
+    # LiveCodeBench release_v6
+    lcb = load_dataset(
+        "livecodebench/code_generation_lite",
+        version_tag="release_v6",
+        split="test",
+        token=hf_token,
+        trust_remote_code=True,
+    )
+    for row in lcb:
+        parts = [
+            str(row.get("question_title", "")),
+            str(row.get("question_content", "")),
+            str(row.get("starter_code", "")),
+        ]
+        eval_texts.append("\n".join(p for p in parts if p))
+        title = str(row.get("question_title", "")).strip()
+        if len(title.split()) >= 3:
+            markers.append(title)
+    counts["livecodebench_release_v6"] = len(lcb)
+
+    return eval_texts, markers, counts
+
+
+def _build_ocr2_upstream_lookup(
+    hf_token: str | None,
+    hydration_script: Path | None = None,
+    hydrated_cache: Path | None = None,
+    dry_run: bool = False,
+) -> tuple[dict[tuple[str, str], str], list[dict[str, Any]] | None]:
+    """Build (dataset, id) -> question text lookup from cache, script, or HF upstream datasets."""
+    if hydrated_cache is not None and hydrated_cache.exists():
+        rows: list[dict[str, Any]] = []
+        with hydrated_cache.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    rows.append(json.loads(line))
+        return {}, rows
+
+    if hydration_script is not None and hydration_script.exists():
+        out_dir = LOCAL_WORK / "ocr2_hydrated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, str(hydration_script), "--output-dir", str(out_dir)]
+        subprocess.run(cmd, check=True)
+        jsonl_files = sorted(out_dir.glob("*.jsonl"))
+        if jsonl_files:
+            rows = []
+            for jf in jsonl_files:
+                with jf.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.strip():
+                            rows.append(json.loads(line))
+            return {}, rows
+
+    if dry_run:
+        return {}, None
+
+    # Direct upstream HF lookup for TACO, APPS, CodeContests, open-r1/codeforces
+    from datasets import load_dataset
+
+    lookup: dict[tuple[str, str], str] = {}
+    upstream_specs = [
+        ("taco", "BAAI/TACO", None, "train", "id", "question"),
+        ("apps", "codeparrot/apps", None, "train", "problem_id", "question"),
+        ("code_contests", "deepmind/code_contests", None, "train", "name", "description"),
+        ("codeforces", "open-r1/codeforces", None, "train", "id", "description"),
+    ]
+    for ds_key, repo_id, cfg_name, split_name, id_col, q_col in upstream_specs:
+        try:
+            ds = load_dataset(repo_id, cfg_name, split=split_name, streaming=True, token=hf_token)
+            for idx, row in enumerate(ds):
+                rid = str(row.get(id_col, idx)).strip()
+                q = str(row.get(q_col, "")).strip()
+                if q:
+                    lookup[(ds_key, rid)] = q
+                    lookup[("", rid)] = q
+        except Exception as exc:
+            print(f"[curate_prompts] Warning: upstream hydration source {repo_id} skipped: {exc}", flush=True)
+    return lookup, None
+
+
+def _load_sources(
+    hf_token: str | None,
+    target_total: int,
+    ocr2_hydration_script: Path | None,
+    ocr2_hydrated_cache: Path | None,
+    dry_run: bool,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Stream and normalize all 4 locked Stage 1 prompt sources."""
+    if dry_run:
+        # Synthetic offline dry-run exercising the full dedup/decontam/carveout pipeline
+        pools: dict[str, list[dict[str, Any]]] = {
+            "nemotron_v2": [
+                {
+                    "id": f"nemotron_{i:06d}",
+                    "source": "nemotron_v2_code",
+                    "lang": "python",
+                    "num_turns": 1,
+                    "messages": [{"role": "user", "content": f"Write a Python utility #{i} to parse structured JSON logs with retry."}],
+                }
+                for i in range(max(80, target_total))
+            ],
+            "ocr2_python": [
+                {
+                    "id": f"ocr2_python_{i:06d}",
+                    "source": "opencodereasoning2",
+                    "lang": "python",
+                    "problem_id": f"taco:py_{i}",
+                    "num_turns": 1,
+                    "messages": [{"role": "user", "content": f"Solve competitive programming problem P{i} in Python using dynamic programming on trees."}],
+                }
+                for i in range(max(40, target_total // 2))
+            ],
+            "ocr2_cpp": [
+                {
+                    "id": f"ocr2_cpp_{i:06d}",
+                    "source": "opencodereasoning2",
+                    "lang": "cpp",
+                    "problem_id": f"codeforces:cpp_{i}",
+                    "num_turns": 1,
+                    "messages": [{"role": "user", "content": f"Solve competitive programming problem C{i} in C++ using segment trees with lazy propagation."}],
+                }
+                for i in range(max(40, target_total // 2))
+            ],
+            "magicoder": [
+                {
+                    "id": f"magicoder_{i:06d}",
+                    "source": "magicoder_oss_75k",
+                    "lang": "python",
+                    "num_turns": 1,
+                    "messages": [{"role": "user", "content": f"Implement a reusable Python library class Helper{i} with unit tests."}],
+                }
+                for i in range(max(60, target_total))
+            ],
+            "multiturn": [
+                {
+                    "id": f"codefeedback_{i:06d}",
+                    "source": "code_feedback",
+                    "lang": "python",
+                    "num_turns": 3,
+                    "messages": [
+                        {"role": "user", "content": f"Write a Python cache manager #{i} with LRU eviction."},
+                        {"role": "user", "content": f"My test fails on concurrent access for cache #{i}; add thread safety."},
+                        {"role": "user", "content": f"Now add TTL expiration to cache #{i} without O(n) scans."},
+                    ],
+                }
+                for i in range(max(60, target_total))
+            ],
+        }
+        return pools, {"dry_run": True, "ocr2_hydration": {"hit_rate": 1.0, "unique_problems": len(pools["ocr2_python"]) + len(pools["ocr2_cpp"])}}
+
+    from datasets import load_dataset
+
+    meta: dict[str, Any] = {}
+    pools = defaultdict(list)
+
+    # 1. Nemotron-Post-Training-Dataset-v2 (SFT, code split) — gated
+    nem_cap = int(target_total * 0.70)
+    nem_ds = load_dataset(
+        "nvidia/Nemotron-Post-Training-Dataset-v2",
+        "SFT",
+        split="code",
+        streaming=True,
+        token=hf_token,
+    )
+    for idx, row in enumerate(nem_ds):
+        msgs = _extract_user_only_messages(row.get("messages") or row.get("conversations") or [])
+        if not msgs:
+            continue
+        rec = {
+            "id": f"nemotron_{idx:07d}",
+            "source": "nemotron_v2_code",
+            "lang": str(row.get("language") or "mixed").lower(),
+            "num_turns": len(msgs),
+            "messages": msgs,
+        }
+        if len(msgs) >= 2:
+            pools["multiturn"].append(rec)
+        else:
+            pools["nemotron_v2"].append(rec)
+        if len(pools["nemotron_v2"]) >= nem_cap:
+            break
+
+    # 2. nvidia/OpenCodeReasoning-2 (python + cpp) with mandatory upstream hydration
+    lookup, prehydrated_rows = _build_ocr2_upstream_lookup(
+        hf_token=hf_token,
+        hydration_script=ocr2_hydration_script,
+        hydrated_cache=ocr2_hydrated_cache,
+        dry_run=False,
+    )
+    ocr2_raw: list[dict[str, Any]] = []
+    if prehydrated_rows is not None:
+        ocr2_raw = prehydrated_rows
+    else:
+        for split_name in ("python", "cpp"):
+            ds = load_dataset("nvidia/OpenCodeReasoning-2", split=split_name, streaming=True, token=hf_token)
+            for idx, row in enumerate(ds):
+                row_copy = dict(row)
+                row_copy["lang"] = split_name
+                ocr2_raw.append(row_copy)
+                if idx + 1 >= 60_000:
+                    break
+
+    ocr2_hydrated, ocr2_stats = hydrate_ocr2_records(ocr2_raw, lookup, min_hit_rate=0.95)
+    meta["ocr2_hydration"] = ocr2_stats
+    for rec in ocr2_hydrated:
+        if rec["lang"] == "cpp":
+            pools["ocr2_cpp"].append(rec)
+        else:
+            pools["ocr2_python"].append(rec)
+
+    # 3. ise-uiuc/Magicoder-OSS-Instruct-75K
+    mag_ds = load_dataset("ise-uiuc/Magicoder-OSS-Instruct-75K", split="train", streaming=True, token=hf_token)
+    for idx, row in enumerate(mag_ds):
+        problem = str(row.get("problem") or row.get("instruction") or "").strip()
+        if not problem:
+            continue
+        pools["magicoder"].append(
+            {
+                "id": f"magicoder_{idx:06d}",
+                "source": "magicoder_oss_75k",
+                "lang": str(row.get("lang") or "mixed").lower(),
+                "num_turns": 1,
+                "messages": [{"role": "user", "content": problem}],
+            }
+        )
+        if len(pools["magicoder"]) >= int(target_total * 0.50):
+            break
+
+    # 4. m-a-p/Code-Feedback (multi-turn coding/debugging)
+    cf_ds = load_dataset("m-a-p/Code-Feedback", split="train", streaming=True, token=hf_token)
+    for idx, row in enumerate(cf_ds):
+        msgs = _extract_user_only_messages(row.get("messages") or row.get("conversations") or [])
+        if len(msgs) < 2:
+            continue
+        pools["multiturn"].append(
+            {
+                "id": f"codefeedback_{idx:06d}",
+                "source": "code_feedback",
+                "lang": str(row.get("lang") or "mixed").lower(),
+                "num_turns": len(msgs),
+                "messages": msgs,
+            }
+        )
+        if len(pools["multiturn"]) >= int(target_total * 0.50):
+            break
+
+    return dict(pools), meta
+
+
+def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            # Strip internal problem_id from final schema while preserving unified fields
+            clean = {
+                "id": rec["id"],
+                "source": rec["source"],
+                "lang": rec.get("lang", "mixed"),
+                "num_turns": len(rec["messages"]),
+                "messages": rec["messages"],
+            }
+            f.write(json.dumps(clean, ensure_ascii=False) + "\n")
+
+
+def _assert_zero_assistant_or_system(records: list[dict[str, Any]]) -> int:
+    bad = 0
+    for rec in records:
+        for m in rec.get("messages", []):
+            if m.get("role") != "user":
+                bad += 1
+    return bad
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stage 1 CPU prompt curation & zero-hit decontamination.")
+    parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT, help="Persistent Drive experiment root.")
+    parser.add_argument("--target-total", type=int, default=100_000, help="Total training prompts to sample.")
+    parser.add_argument("--heldout-size", type=int, default=200, help="Carved-out multi-turn held-out set size.")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic sampling seed.")
+    parser.add_argument("--ocr2-hydration-script", type=Path, default=None, help="Optional path to OCR-2 prepare_questions.py.")
+    parser.add_argument("--ocr2-hydrated-cache", type=Path, default=None, help="Optional pre-hydrated OCR-2 JSONL file.")
+    parser.add_argument("--dry-run", action="store_true", help="Run small offline dry-run without HF downloads.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    rng = random.Random(args.seed)
+    heartbeat_path = LOCAL_LOGS / "stage1_heartbeat.json"
+
+    target_total = 200 if args.dry_run else args.target_total
+    heldout_size = min(20, args.heldout_size) if args.dry_run else args.heldout_size
+
+    hf_token: str | None = None
+    if not args.dry_run:
+        hf_token = load_hf_token("HF_TOKEN")
+
+    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "loading_eval_corpus", "progress_pct": 5.0})
+    eval_texts, markers, eval_counts = _load_eval_contamination_corpus(hf_token, dry_run=args.dry_run)
+    eval_index = build_contamination_index(
+        eval_texts,
+        ngram_size=13,
+        num_perm=128,
+        jaccard_threshold=0.70,
+        titles_or_entrypoints=markers,
+    )
+
+    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "loading_sources", "progress_pct": 20.0})
+    pools, source_meta = _load_sources(
+        hf_token=hf_token,
+        target_total=target_total,
+        ocr2_hydration_script=args.ocr2_hydration_script,
+        ocr2_hydrated_cache=args.ocr2_hydrated_cache,
+        dry_run=args.dry_run,
+    )
+
+    # Combine all pools for strict pre-sampling cross-source dedup & eval decontam
+    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "deduplicating", "progress_pct": 45.0})
+    all_candidates: list[dict[str, Any]] = []
+    for bucket, recs in pools.items():
+        for r in recs:
+            r["_bucket"] = bucket
+            all_candidates.append(r)
+
+    deduped, dedup_stats = deduplicate_records(all_candidates, jaccard_threshold=0.85, num_perm=128)
+
+    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "decontaminating", "progress_pct": 65.0})
+    clean_by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    decontam_drops: dict[str, int] = defaultdict(int)
+    for rec in deduped:
+        _, full_text = _record_user_text(rec)
+        hit, reason = check_contaminated(full_text, eval_index)
+        if hit:
+            decontam_drops[reason or "unknown"] += 1
+            continue
+        clean_by_bucket[rec["_bucket"]].append(rec)
+
+    # Carve out heldout_multiturn_200.jsonl from clean multi-turn pool BEFORE train sampling
+    mt_pool = clean_by_bucket["multiturn"]
+    rng.shuffle(mt_pool)
+    if len(mt_pool) < heldout_size:
+        raise RuntimeError(f"Insufficient clean multi-turn dialogues ({len(mt_pool)}) for heldout_size={heldout_size}")
+    heldout_records = mt_pool[:heldout_size]
+    mt_train_pool = mt_pool[heldout_size:]
+    clean_by_bucket["multiturn"] = mt_train_pool
+
+    # Build held-out contamination index and verify zero train overlap
+    heldout_texts = [_record_user_text(r)[1] for r in heldout_records]
+    heldout_index = build_contamination_index(heldout_texts, ngram_size=13, num_perm=128, jaccard_threshold=0.70)
+
+    # Locked stratified blend quotas: 35% Nemotron, 20% OCR-2 (10% py + 10% cpp), 25% Magicoder, 20% Multi-turn
+    quotas = {
+        "nemotron_v2": int(round(target_total * 0.35)),
+        "ocr2_python": int(round(target_total * 0.10)),
+        "ocr2_cpp": int(round(target_total * 0.10)),
+        "magicoder": int(round(target_total * 0.25)),
+        "multiturn": target_total
+        - int(round(target_total * 0.35))
+        - int(round(target_total * 0.10))
+        - int(round(target_total * 0.10))
+        - int(round(target_total * 0.25)),
+    }
+
+    train_records: list[dict[str, Any]] = []
+    actual_counts: dict[str, int] = {}
+    for bucket, quota in quotas.items():
+        bucket_recs = clean_by_bucket.get(bucket, [])
+        rng.shuffle(bucket_recs)
+        chosen: list[dict[str, Any]] = []
+        for rec in bucket_recs:
+            if len(chosen) >= quota:
+                break
+            _, full_text = _record_user_text(rec)
+            hit_ho, _ = check_contaminated(full_text, heldout_index)
+            if hit_ho:
+                decontam_drops["heldout_overlap"] += 1
+                continue
+            chosen.append(rec)
+        actual_counts[bucket] = len(chosen)
+        train_records.extend(chosen)
+
+    rng.shuffle(train_records)
+
+    # Final Gate G1.1 Verification Audit (re-verify 0 hits across eval + heldout)
+    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "verifying_g1_1", "progress_pct": 85.0})
+    post_eval_hits = 0
+    post_heldout_hits = 0
+    ocr2_placeholders = 0
+    ocr2_pids_seen: set[str] = set()
+    ocr2_cross_split_dups = 0
+
+    for rec in train_records:
+        _, full_text = _record_user_text(rec)
+        hit_e, _ = check_contaminated(full_text, eval_index)
+        if hit_e:
+            post_eval_hits += 1
+        hit_h, _ = check_contaminated(full_text, heldout_index)
+        if hit_h:
+            post_heldout_hits += 1
+        if rec.get("source") == "opencodereasoning2":
+            if _is_placeholder_question(full_text):
+                ocr2_placeholders += 1
+            pid = rec.get("problem_id")
+            if pid in ocr2_pids_seen:
+                ocr2_cross_split_dups += 1
+            elif pid is not None:
+                ocr2_pids_seen.add(pid)
+
+    residual_non_user = _assert_zero_assistant_or_system(train_records) + _assert_zero_assistant_or_system(heldout_records)
+
+    audit = {
+        "gate": "G1.1",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "dry_run": args.dry_run,
+        "seed": args.seed,
+        "target_total": target_total,
+        "actual_train_total": len(train_records),
+        "actual_heldout_total": len(heldout_records),
+        "quotas": quotas,
+        "actual_counts_by_bucket": actual_counts,
+        "eval_corpus_counts": eval_counts,
+        "dedup_stats": dedup_stats,
+        "decontam_drops_by_reason": dict(decontam_drops),
+        "source_meta": source_meta,
+        "post_audit_verification": {
+            "eval_contamination_hits": post_eval_hits,
+            "heldout_contamination_hits": post_heldout_hits,
+            "residual_non_user_messages": residual_non_user,
+            "ocr2_placeholder_questions": ocr2_placeholders,
+            "ocr2_cross_split_dup_problem_ids": ocr2_cross_split_dups,
+        },
+    }
+    audit["passed"] = (
+        post_eval_hits == 0
+        and post_heldout_hits == 0
+        and residual_non_user == 0
+        and ocr2_placeholders == 0
+        and ocr2_cross_split_dups == 0
+    )
+
+    # Atomic sync to Drive
+    local_stage_dir = Path(tempfile.mkdtemp(prefix="stage1_out_", dir=str(LOCAL_WORK) if LOCAL_WORK.exists() else None))
+    drive_data_dir = args.drive_root / "data"
+    try:
+        train_local = local_stage_dir / "coding_prompts_100k.jsonl"
+        heldout_local = local_stage_dir / "heldout_multiturn_200.jsonl"
+        audit_local = local_stage_dir / "stage1_decontam_audit.json"
+
+        _write_jsonl(train_local, train_records)
+        _write_jsonl(heldout_local, heldout_records)
+        audit_local.write_text(json.dumps(audit, indent=2, sort_keys=True), encoding="utf-8")
+
+        atomic_sync_file_to_drive(train_local, drive_data_dir / train_local.name)
+        atomic_sync_file_to_drive(heldout_local, drive_data_dir / heldout_local.name)
+        atomic_sync_file_to_drive(audit_local, drive_data_dir / audit_local.name)
+    finally:
+        import shutil
+
+        shutil.rmtree(local_stage_dir, ignore_errors=True)
+
+    write_heartbeat(
+        heartbeat_path,
+        {
+            "pid": os.getpid(),
+            "status": "completed" if audit["passed"] else "failed_gate_g1_1",
+            "progress_pct": 100.0,
+            "train_count": len(train_records),
+            "heldout_count": len(heldout_records),
+        },
+    )
+    print(f"[curate_prompts] Gate G1.1 passed={audit['passed']} train={len(train_records)} heldout={len(heldout_records)}", flush=True)
+    return 0 if audit["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
