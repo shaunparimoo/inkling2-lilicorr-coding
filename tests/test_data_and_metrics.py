@@ -117,6 +117,66 @@ def test_hydrate_ocr2_records_rejects_placeholders() -> None:
         hydrate_ocr2_records(bad_rows, {}, min_hit_rate=0.95)
 
 
+def test_hydrate_ocr2_records_dataset_split_index_lookup() -> None:
+    # Live OCR-2 schema: `split` is the upstream split ('train'/'test'/'valid'), NOT language!
+    raw_rows = [
+        {
+            "dataset": "taco",
+            "split": "train",
+            "index": "20120",
+            "id": "md5_taco_20120",
+            "question_id": "md5_taco_20120",
+            "lang": "cpp",
+            "question": "-",
+        },
+        {
+            # Cross-split duplicate of the same problem in python split
+            "dataset": "taco",
+            "split": "train",
+            "index": "20120",
+            "id": "md5_taco_20120",
+            "question_id": "md5_taco_20120",
+            "lang": "python",
+            "question": "-",
+        },
+        {
+            "dataset": "apps",
+            "split": "test",
+            "index": 42,
+            "id": "md5_apps_42",
+            "question_id": "md5_apps_42",
+            "lang": "python",
+            "question": "-",
+        },
+        {
+            "dataset": "code_contests",
+            "split": "valid",
+            "index": "7",
+            "id": "md5_cc_7",
+            "question_id": "md5_cc_7",
+            "lang": "cpp",
+            "question": "-",
+        },
+    ]
+    lookup = {
+        ("taco", "train", "20120"): "Given a tree with N vertices, compute the diameter in linear time.",
+        ("apps", "test", "42"): "Determine the minimum number of operations to sort an array of length N.",
+        ("code_contests", "valid", "7"): "Find the number of valid bracket sequences of length 2N modulo 998244353.",
+    }
+
+    hydrated, stats = hydrate_ocr2_records(raw_rows, lookup, min_hit_rate=0.95)
+    assert len(hydrated) == 3
+    assert stats["hit_rate"] == 1.0
+    assert stats["dropped_cross_split_dup_pid"] == 1
+    assert hydrated[0]["lang"] == "cpp"
+    assert "C++" in hydrated[0]["messages"][0]["content"]
+    assert "diameter in linear time" in hydrated[0]["messages"][0]["content"]
+    assert hydrated[1]["lang"] == "python"
+    assert "minimum number of operations" in hydrated[1]["messages"][0]["content"]
+    assert hydrated[2]["lang"] == "cpp"
+    assert "valid bracket sequences" in hydrated[2]["messages"][0]["content"]
+
+
 # ---------------------------------------------------------------------------
 # 2. src/generate_traces.py
 # ---------------------------------------------------------------------------

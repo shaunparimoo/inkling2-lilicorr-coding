@@ -141,7 +141,7 @@ dataset:
   sources:
     nemotron_v2_code:
       hf_repo: nvidia/Nemotron-Post-Training-Dataset-v2
-      config: SFT
+      config: default
       split: code
       gated: true
       weight: 0.35

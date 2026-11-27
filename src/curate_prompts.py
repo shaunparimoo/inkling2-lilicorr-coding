@@ -2,7 +2,7 @@
 """Stage 1 CPU prompt curation, OpenCodeReasoning-2 hydration, dedup & decontamination.
 
 Implements the locked Stage 1 blend and Gate G1.1 zero-contamination checks:
-  - 35% nvidia/Nemotron-Post-Training-Dataset-v2 (config="SFT", split="code", gated via HF_TOKEN)
+  - 35% nvidia/Nemotron-Post-Training-Dataset-v2 (default config, split="code", gated via HF_TOKEN)
   - 20% nvidia/OpenCodeReasoning-2 (~10K python + ~10K cpp, unique problems <= 34,799,
         with external upstream question hydration & cross-split dedup)
   - 25% ise-uiuc/Magicoder-OSS-Instruct-75K
@@ -322,10 +322,16 @@ def _is_placeholder_question(text: str | None) -> bool:
 
 def hydrate_ocr2_records(
     raw_rows: Iterable[dict[str, Any]],
-    upstream_lookup: dict[tuple[str, str], str],
+    upstream_lookup: dict[tuple[str, ...], str],
     min_hit_rate: float = 0.95,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Hydrate OpenCodeReasoning-2 rows via (dataset, id), enforcing <=34,799 unique problems & 0 cross-split dups."""
+    """Hydrate OpenCodeReasoning-2 rows via (dataset, split, index) or (dataset, id).
+
+    Enforces <=34,799 unique problems and 0 cross-split duplicates. Note that in live
+    OCR-2 rows, ``row["split"]`` is the upstream dataset split (``train``/``test``/``valid``),
+    NOT the programming language; language comes from ``row["lang"]`` (set by the HF
+    ``python``/``cpp`` split streamed in ``_load_sources``).
+    """
     hydrated: list[dict[str, Any]] = []
     seen_problem_ids: set[str] = set()
     total_seen = 0
@@ -335,16 +341,40 @@ def hydrate_ocr2_records(
 
     for idx, row in enumerate(raw_rows):
         total_seen += 1
-        lang = str(row.get("lang") or row.get("split") or "python").lower()
+        raw_lang = str(row.get("lang") or "").strip().lower()
+        if not raw_lang:
+            split_hint = str(row.get("split") or "").strip().lower()
+            raw_lang = split_hint if split_hint in ("python", "cpp", "c++") else "python"
+        lang = "cpp" if raw_lang in ("cpp", "c++") else "python"
+
         dataset_name = str(row.get("dataset") or row.get("source") or "").strip().lower()
+        upstream_split = str(row.get("split") or "").strip().lower()
+        raw_index = row.get("index")
+        index_str = str(raw_index).strip() if raw_index is not None and str(raw_index).strip() != "" else ""
         raw_id = str(row.get("id") or row.get("question_id") or "").strip()
-        problem_key = f"{dataset_name}:{raw_id}" if (dataset_name or raw_id) else f"row_{idx}"
+
+        if dataset_name and raw_id:
+            problem_key = f"{dataset_name}:{raw_id}"
+        elif dataset_name and upstream_split and index_str:
+            problem_key = f"{dataset_name}:{upstream_split}:{index_str}"
+        elif raw_id:
+            problem_key = raw_id
+        else:
+            problem_key = f"row_{idx}"
 
         q_text = row.get("question") or row.get("input") or ""
         if _is_placeholder_question(q_text):
-            q_text = upstream_lookup.get((dataset_name, raw_id), "")
-            if _is_placeholder_question(q_text):
-                # Try id-only fallback key
+            # Primary live OCR-2 join key: (dataset, split, str(index))
+            if dataset_name and upstream_split and index_str:
+                q_text = upstream_lookup.get((dataset_name, upstream_split, index_str), "")
+            # Fallback 1: (dataset, raw_id)
+            if _is_placeholder_question(q_text) and raw_id:
+                q_text = upstream_lookup.get((dataset_name, raw_id), "")
+            # Fallback 2: (dataset, str(index))
+            if _is_placeholder_question(q_text) and index_str:
+                q_text = upstream_lookup.get((dataset_name, index_str), "")
+            # Fallback 3: id-only key
+            if _is_placeholder_question(q_text) and raw_id:
                 q_text = upstream_lookup.get(("", raw_id), "")
 
         if _is_placeholder_question(q_text):
@@ -357,13 +387,13 @@ def hydrate_ocr2_records(
             continue
         seen_problem_ids.add(problem_key)
 
-        lang_label = "C++" if lang in ("cpp", "c++") else "Python"
+        lang_label = "C++" if lang == "cpp" else "Python"
         content = f"Solve the following competitive programming problem in {lang_label}.\n\n{str(q_text).strip()}"
         hydrated.append(
             {
                 "id": f"ocr2_{lang}_{len(hydrated):06d}",
                 "source": "opencodereasoning2",
-                "lang": "cpp" if lang in ("cpp", "c++") else "python",
+                "lang": lang,
                 "problem_id": problem_key,
                 "num_turns": 1,
                 "messages": [{"role": "user", "content": content}],
@@ -411,6 +441,35 @@ def _extract_user_only_messages(raw_messages: Any) -> list[dict[str, str]]:
     return out
 
 
+LCB_RELEASE_V6_FILES = (
+    "test.jsonl",
+    "test2.jsonl",
+    "test3.jsonl",
+    "test4.jsonl",
+    "test5.jsonl",
+    "test6.jsonl",
+)
+
+
+def _load_livecodebench_release_v6(hf_token: str | None) -> list[dict[str, Any]]:
+    """Download LiveCodeBench release_v6 JSONL shards directly via hf_hub_download (datasets 4.x safe)."""
+    from huggingface_hub import hf_hub_download
+
+    rows: list[dict[str, Any]] = []
+    for filename in LCB_RELEASE_V6_FILES:
+        local_path = hf_hub_download(
+            "livecodebench/code_generation_lite",
+            filename=filename,
+            repo_type="dataset",
+            token=hf_token,
+        )
+        with open(local_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    rows.append(json.loads(line))
+    return rows
+
+
 def _load_eval_contamination_corpus(hf_token: str | None, dry_run: bool = False) -> tuple[list[str], list[str], dict[str, int]]:
     """Load HumanEval+, MBPP+, and LiveCodeBench release_v6 texts for hard decontamination."""
     from datasets import load_dataset
@@ -440,14 +499,8 @@ def _load_eval_contamination_corpus(hf_token: str | None, dry_run: bool = False)
         eval_texts.append("\n".join(parts))
     counts["mbppplus"] = len(mbpp)
 
-    # LiveCodeBench release_v6
-    lcb = load_dataset(
-        "livecodebench/code_generation_lite",
-        version_tag="release_v6",
-        split="test",
-        token=hf_token,
-        trust_remote_code=True,
-    )
+    # LiveCodeBench release_v6 (direct JSONL download; datasets 4.x drops loading scripts)
+    lcb = _load_livecodebench_release_v6(hf_token=hf_token)
     for row in lcb:
         parts = [
             str(row.get("question_title", "")),
@@ -468,8 +521,12 @@ def _build_ocr2_upstream_lookup(
     hydration_script: Path | None = None,
     hydrated_cache: Path | None = None,
     dry_run: bool = False,
-) -> tuple[dict[tuple[str, str], str], list[dict[str, Any]] | None]:
-    """Build (dataset, id) -> question text lookup from cache, script, or HF upstream datasets."""
+) -> tuple[dict[tuple[str, ...], str], list[dict[str, Any]] | None]:
+    """Build (dataset, split, index) / (dataset, id) -> question text lookup (datasets 4.x & low-RAM safe).
+
+    Streams each upstream dataset and retains ONLY ``question``/``description`` strings
+    (never solutions or test cases) so 13.6 GB RAM CPU Colab stays well under budget.
+    """
     if hydrated_cache is not None and hydrated_cache.exists():
         rows: list[dict[str, Any]] = []
         with hydrated_cache.open("r", encoding="utf-8") as f:
@@ -496,27 +553,84 @@ def _build_ocr2_upstream_lookup(
     if dry_run:
         return {}, None
 
-    # Direct upstream HF lookup for TACO, APPS, CodeContests, open-r1/codeforces
     from datasets import load_dataset
+    from huggingface_hub import hf_hub_download
+    import pyarrow.parquet as pq
 
-    lookup: dict[tuple[str, str], str] = {}
-    upstream_specs = [
-        ("taco", "BAAI/TACO", None, "train", "id", "question"),
-        ("apps", "codeparrot/apps", None, "train", "problem_id", "question"),
-        ("code_contests", "deepmind/code_contests", None, "train", "name", "description"),
-        ("codeforces", "open-r1/codeforces", None, "train", "id", "description"),
-    ]
-    for ds_key, repo_id, cfg_name, split_name, id_col, q_col in upstream_specs:
+    lookup: dict[tuple[str, ...], str] = {}
+
+    # 1. BAAI/TACO — read only `question` column from Parquet shards via hf_hub_download
+    taco_shards = {
+        "train": [f"ALL/train-{i:05d}-of-00009.parquet" for i in range(9)],
+        "test": ["ALL/test-00000-of-00001.parquet"],
+    }
+    for sp, filenames in taco_shards.items():
+        row_idx = 0
         try:
-            ds = load_dataset(repo_id, cfg_name, split=split_name, streaming=True, token=hf_token)
+            for fn in filenames:
+                local_pq = hf_hub_download("BAAI/TACO", filename=fn, repo_type="dataset", token=hf_token)
+                table = pq.read_table(local_pq, columns=["question"])
+                for q_val in table.column("question").to_pylist():
+                    q = str(q_val or "").strip()
+                    if q:
+                        lookup[("taco", sp, str(row_idx))] = q
+                    row_idx += 1
+        except Exception as exc:
+            print(f"[curate_prompts] Warning: BAAI/TACO split={sp} hydration partial/skipped: {exc}", flush=True)
+
+    # 2. codeparrot/apps — stream train.jsonl and test.jsonl via hf_hub_download
+    for sp in ("train", "test"):
+        try:
+            local_jsonl = hf_hub_download(
+                "codeparrot/apps", filename=f"{sp}.jsonl", repo_type="dataset", token=hf_token
+            )
+            with open(local_jsonl, "r", encoding="utf-8") as fh:
+                for idx, line in enumerate(fh):
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    q = str(row.get("question", "")).strip()
+                    if not q:
+                        continue
+                    lookup[("apps", sp, str(idx))] = q
+                    rid = str(row.get("id", row.get("problem_id", idx))).strip()
+                    if rid:
+                        lookup[("apps", sp, rid)] = q
+                        lookup[("apps", rid)] = q
+        except Exception as exc:
+            print(f"[curate_prompts] Warning: codeparrot/apps split={sp} skipped: {exc}", flush=True)
+
+    # 3. deepmind/code_contests — native streaming in datasets 4.8.5
+    for sp in ("train", "valid", "test"):
+        try:
+            ds = load_dataset("deepmind/code_contests", split=sp, streaming=True, token=hf_token)
             for idx, row in enumerate(ds):
-                rid = str(row.get(id_col, idx)).strip()
-                q = str(row.get(q_col, "")).strip()
-                if q:
-                    lookup[(ds_key, rid)] = q
+                q = str(row.get("description", "")).strip()
+                if not q:
+                    continue
+                lookup[("code_contests", sp, str(idx))] = q
+                name = str(row.get("name", "")).strip()
+                if name:
+                    lookup[("code_contests", name)] = q
+        except Exception as exc:
+            print(f"[curate_prompts] Warning: deepmind/code_contests split={sp} skipped: {exc}", flush=True)
+
+    # 4. open-r1/codeforces — native streaming (retains only description string)
+    for sp in ("train", "test"):
+        try:
+            ds = load_dataset("open-r1/codeforces", split=sp, streaming=True, token=hf_token)
+            for idx, row in enumerate(ds):
+                q = str(row.get("description", "")).strip()
+                if not q:
+                    continue
+                lookup[("codeforces", sp, str(idx))] = q
+                rid = str(row.get("id", idx)).strip()
+                if rid:
+                    lookup[("codeforces", rid)] = q
                     lookup[("", rid)] = q
         except Exception as exc:
-            print(f"[curate_prompts] Warning: upstream hydration source {repo_id} skipped: {exc}", flush=True)
+            print(f"[curate_prompts] Warning: open-r1/codeforces split={sp} skipped: {exc}", flush=True)
+
     return lookup, None
 
 
@@ -595,11 +709,10 @@ def _load_sources(
     meta: dict[str, Any] = {}
     pools = defaultdict(list)
 
-    # 1. Nemotron-Post-Training-Dataset-v2 (SFT, code split) — gated
+    # 1. Nemotron-Post-Training-Dataset-v2 (default config, code split) — gated
     nem_cap = int(target_total * 0.70)
     nem_ds = load_dataset(
         "nvidia/Nemotron-Post-Training-Dataset-v2",
-        "SFT",
         split="code",
         streaming=True,
         token=hf_token,

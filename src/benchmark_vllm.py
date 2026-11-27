@@ -378,6 +378,63 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                             "messages": rec.get("messages", [{"role": "user", "content": rec.get("prompt", "")}]),
                         }
                     )
+        elif suite == "lcb_code_gen":
+            # Direct JSONL download via hf_hub_download (datasets 4.x drops loading scripts)
+            try:
+                from huggingface_hub import hf_hub_download
+
+                hf_token = os.environ.get("HF_TOKEN")
+                lcb_files = (
+                    "test.jsonl",
+                    "test2.jsonl",
+                    "test3.jsonl",
+                    "test4.jsonl",
+                    "test5.jsonl",
+                    "test6.jsonl",
+                )
+                for fn in lcb_files:
+                    local_path = hf_hub_download(
+                        "livecodebench/code_generation_lite",
+                        filename=fn,
+                        repo_type="dataset",
+                        token=hf_token,
+                    )
+                    with open(local_path, "r", encoding="utf-8") as f:
+                        for line in f:
+                            if not line.strip():
+                                continue
+                            rec = json.loads(line)
+                            tid = str(rec.get("question_id") or f"lcb_{len(tasks)}")
+                            parts = [
+                                str(rec.get("question_title", "")).strip(),
+                                str(rec.get("question_content", "")).strip(),
+                                str(rec.get("starter_code", "")).strip(),
+                            ]
+                            prompt = "\n\n".join(p for p in parts if p)
+                            tasks.append(
+                                {
+                                    "suite": suite,
+                                    "task_id": tid,
+                                    "conversation_id": tid,
+                                    "messages": [{"role": "user", "content": prompt}],
+                                }
+                            )
+            except Exception as exc:
+                LOGGER.warning("LiveCodeBench hf_hub_download unavailable (%s); using fallback tasks.", exc)
+                for i in range(5):
+                    tasks.append(
+                        {
+                            "suite": suite,
+                            "task_id": f"{suite}_{i}",
+                            "conversation_id": f"{suite}_{i}",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": f"[{suite}] Solve algorithmic coding problem #{i} in Python with optimal complexity.",
+                                }
+                            ],
+                        }
+                    )
         else:
             for i in range(5):
                 tasks.append(
