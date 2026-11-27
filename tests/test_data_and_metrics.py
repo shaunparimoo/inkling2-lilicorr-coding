@@ -1,0 +1,264 @@
+"""Unit tests for Stage 1 curation/decontam, Stage 3 shard resume, and Stage 2/5 metrics & stats."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from src.benchmark_vllm import (
+    compute_spec_decode_deltas,
+    compute_spec_decode_metrics,
+    parse_prometheus_metrics,
+    verify_token_accounting,
+)
+from src.compare_runs import (
+    check_metadata_parity,
+    check_zero_padded_tokens,
+    paired_bootstrap_ci,
+)
+from src.curate_prompts import (
+    build_contamination_index,
+    check_contaminated,
+    deduplicate_records,
+    extract_ngrams,
+    hydrate_ocr2_records,
+    normalize_prompt,
+)
+from src.generate_traces import find_completed_shards
+
+
+# ---------------------------------------------------------------------------
+# 1. src/curate_prompts.py
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_prompt_and_extract_ngrams() -> None:
+    raw = "Please solve the following:\n```python\n\\text{Return}   A + B\n```"
+    norm = normalize_prompt(raw)
+    assert norm == "return a + b"
+
+    text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+    ng13 = extract_ngrams(text, n=13)
+    assert len(ng13) == 2
+    assert "one two three four five six seven eight nine ten eleven twelve thirteen" in ng13
+    assert extract_ngrams("too short prompt", n=13) == set()
+
+
+def test_contamination_index_exact_and_ngram() -> None:
+    eval_prompt = (
+        "Write a function that takes a list of integers and returns the longest strictly "
+        "increasing subsequence length in O(n log n) time complexity."
+    )
+    index = build_contamination_index([eval_prompt], ngram_size=13, jaccard_threshold=0.70)
+
+    # Exact match (even with wrapper & casing changes)
+    hit_exact, reason_exact = check_contaminated("Question: " + eval_prompt.upper(), index)
+    assert hit_exact is True
+    assert reason_exact == "exact_hash"
+
+    # 13-gram overlap embedded inside a longer prompt
+    overlapping = (
+        "Here is an unrelated intro paragraph about graphs. "
+        "Write a function that takes a list of integers and returns the longest strictly "
+        "increasing subsequence length in O(n log n) time complexity. And add tests."
+    )
+    hit_ng, reason_ng = check_contaminated(overlapping, index)
+    assert hit_ng is True
+    assert reason_ng in ("13gram_overlap", "10gram_overlap")
+
+    # Completely unrelated coding prompt must pass cleanly
+    clean = "Implement a thread-safe LRU cache in C++17 using std::list and std::unordered_map."
+    hit_clean, reason_clean = check_contaminated(clean, index)
+    assert hit_clean is False
+    assert reason_clean is None
+
+
+def test_deduplicate_records() -> None:
+    records = [
+        {"id": "1", "problem_id": "cf:100A", "messages": [{"role": "user", "content": "Solve minimum spanning tree using Kruskal algorithm in Python."}]},
+        # Duplicate problem_id
+        {"id": "2", "problem_id": "cf:100A", "messages": [{"role": "user", "content": "Different text but same problem id."}]},
+        # Exact duplicate text
+        {"id": "3", "problem_id": "cf:101B", "messages": [{"role": "user", "content": "SOLVE MINIMUM SPANNING TREE USING KRUSKAL ALGORITHM IN PYTHON."}]},
+        # Distinct record
+        {"id": "4", "problem_id": "cf:202C", "messages": [{"role": "user", "content": "Build an HTTP/1.1 chunked transfer encoding parser in Rust."}]},
+    ]
+    kept, stats = deduplicate_records(records, jaccard_threshold=0.85)
+    assert len(kept) == 2
+    assert [r["id"] for r in kept] == ["1", "4"]
+    assert stats["dropped_problem_id"] == 1
+    assert stats["dropped_exact"] == 1
+
+
+def test_hydrate_ocr2_records_rejects_placeholders() -> None:
+    raw_rows = [
+        {"dataset": "codeforces", "id": "100A", "lang": "python", "question": "-"},
+        {"dataset": "codeforces", "id": "100A", "lang": "cpp", "question": "-"},  # cross-split dup pid
+        {"dataset": "atcoder", "id": "abc001", "lang": "cpp", "question": "-"},
+    ]
+    lookup = {
+        ("codeforces", "100A"): "Given N integers, compute the maximum subarray sum modulo 10^9+7.",
+        ("atcoder", "abc001"): "Find the shortest path in a weighted directed acyclic graph with N nodes.",
+    }
+    hydrated, stats = hydrate_ocr2_records(raw_rows, lookup, min_hit_rate=0.95)
+    assert len(hydrated) == 2  # cross-split duplicate 100A deduplicated
+    assert stats["hit_rate"] == 1.0
+    assert stats["dropped_cross_split_dup_pid"] == 1
+    assert all("-" != r["messages"][0]["content"].strip() for r in hydrated)
+
+    # Unresolved "-" placeholders below min_hit_rate must raise RuntimeError
+    bad_rows = [
+        {"dataset": "codeforces", "id": "999Z", "lang": "python", "question": "-"},
+        {"dataset": "codeforces", "id": "998Y", "lang": "python", "question": "-"},
+    ]
+    with pytest.raises(RuntimeError, match="hydration hit rate"):
+        hydrate_ocr2_records(bad_rows, {}, min_hit_rate=0.95)
+
+
+# ---------------------------------------------------------------------------
+# 2. src/generate_traces.py
+# ---------------------------------------------------------------------------
+
+
+def test_find_completed_shards_resume_logic(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir()
+
+    # Empty dir returns clean defaults
+    paths, ids, next_idx = find_completed_shards(traces_dir)
+    assert paths == []
+    assert ids == set()
+    assert next_idx == 0
+
+    # Write 2 valid shards + 1 corrupt shard + 1 unrelated file
+    pq.write_table(pa.Table.from_pylist([{"prompt_id": "p0"}, {"prompt_id": "p1"}]), traces_dir / "shard_0000.parquet")
+    pq.write_table(pa.Table.from_pylist([{"prompt_id": "p2"}, {"prompt_id": "p3"}]), traces_dir / "shard_0001.parquet")
+    (traces_dir / "shard_0002.parquet").write_bytes(b"corrupt-not-parquet")
+    (traces_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
+
+    paths, ids, next_idx = find_completed_shards(traces_dir)
+    assert [p.name for p in paths] == ["shard_0000.parquet", "shard_0001.parquet"]
+    assert ids == {"p0", "p1", "p2", "p3"}
+    assert next_idx == 2
+
+
+# ---------------------------------------------------------------------------
+# 3. src/benchmark_vllm.py
+# ---------------------------------------------------------------------------
+
+
+def test_prometheus_parsing_and_spec_decode_metrics() -> None:
+    pre_text = """
+# HELP vllm:spec_decode_num_drafts_total Total drafts
+vllm:spec_decode_num_drafts_total{model_name="inkling2"} 10.0
+vllm:spec_decode_num_draft_tokens_total{model_name="inkling2"} 70.0
+vllm:spec_decode_num_accepted_tokens_total{model_name="inkling2"} 30.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="inkling2",position="0"} 8.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="inkling2",position="1"} 5.0
+vllm:prefix_cache_hits_total{model_name="inkling2"} 100.0
+vllm:prefix_cache_queries_total{model_name="inkling2"} 200.0
+vllm:num_requests_running{model_name="inkling2"} 0.0
+"""
+    post_text = """
+vllm:spec_decode_num_drafts_total{model_name="inkling2"} 110.0
+vllm:spec_decode_num_draft_tokens_total{model_name="inkling2"} 770.0
+vllm:spec_decode_num_accepted_tokens_total{model_name="inkling2"} 380.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="inkling2",position="0"} 98.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="inkling2",position="1"} 75.0
+vllm:prefix_cache_hits_total{model_name="inkling2"} 250.0
+vllm:prefix_cache_queries_total{model_name="inkling2"} 400.0
+vllm:num_requests_running{model_name="inkling2"} 0.0
+"""
+    pre = parse_prometheus_metrics(pre_text)
+    post = parse_prometheus_metrics(post_text)
+
+    deltas = compute_spec_decode_deltas(pre, post)
+    assert deltas["delta_drafts"] == pytest.approx(100.0)
+    assert deltas["delta_draft_tokens"] == pytest.approx(700.0)
+    assert deltas["delta_accepted_tokens"] == pytest.approx(350.0)
+
+    metrics = compute_spec_decode_metrics(pre, post, is_ar=False)
+    # tau = 1 + dA / dD = 1 + 350 / 100 = 4.5
+    # alpha = dA / dP = 350 / 700 = 0.5
+    assert metrics["tau"] == pytest.approx(4.5)
+    assert metrics["alpha"] == pytest.approx(0.5)
+    assert metrics["tau"] != metrics["alpha"]
+    assert metrics["per_position_acceptance"]["0"] == pytest.approx(0.90)
+    assert metrics["per_position_acceptance"]["1"] == pytest.approx(0.70)
+    assert metrics["prefix_cache_hit_rate"] == pytest.approx(150.0 / 200.0)
+
+    # AR mode must report tau == 1.0 and alpha == 0.0
+    ar_metrics = compute_spec_decode_metrics(pre, post, is_ar=True)
+    assert ar_metrics["tau"] == 1.0
+    assert ar_metrics["alpha"] == 0.0
+
+
+def test_verify_token_accounting_pass_and_fail() -> None:
+    # dA + dD = 350 + 100 = 450; sum(L_i - 1) = (201-1) + (251-1) = 450 -> 0% error
+    ok, err = verify_token_accounting(350.0, 100.0, [201, 251], tolerance=0.02)
+    assert ok is True
+    assert math.isclose(err, 0.0, abs_tol=1e-9)
+
+    # 10% discrepancy must fail 2% tolerance
+    ok_bad, err_bad = verify_token_accounting(300.0, 100.0, [201, 251], tolerance=0.02)
+    assert ok_bad is False
+    assert err_bad > 0.02
+
+
+# ---------------------------------------------------------------------------
+# 4. src/compare_runs.py
+# ---------------------------------------------------------------------------
+
+
+def test_check_metadata_parity_pass_and_fail() -> None:
+    meta_a = {"gpu_name": "NVIDIA RTX PRO 6000", "compute_capability": "12.0", "reasoning_effort": "high"}
+    meta_b = {"gpu_name": "NVIDIA RTX PRO 6000", "compute_capability": "12.0", "reasoning_effort": "high"}
+    meta_c_bad = {"gpu_name": "NVIDIA H100 80GB HBM3", "compute_capability": "9.0", "reasoning_effort": "high"}
+
+    res_ok = check_metadata_parity(meta_a, meta_b)
+    assert res_ok["passed"] is True
+    assert res_ok["issues"] == []
+
+    res_bad = check_metadata_parity(meta_a, meta_b, meta_c_bad)
+    assert res_bad["passed"] is False
+    assert any("GPU SKU mismatch" in msg for msg in res_bad["issues"])
+
+
+def test_paired_bootstrap_ci_deterministic_and_clustered() -> None:
+    vals_a = [10.0, 12.0, 11.0, 13.0, 10.5, 11.5]
+    vals_b = [15.0, 18.0, 16.5, 19.5, 15.75, 17.25]  # exact 1.5x ratio
+    ratio_fn = lambda a, b: (sum(b) / len(b)) / (sum(a) / len(a))
+
+    pt1, lo1, hi1 = paired_bootstrap_ci(vals_a, vals_b, ratio_fn, n_resamples=500, seed=42)
+    pt2, lo2, hi2 = paired_bootstrap_ci(vals_a, vals_b, ratio_fn, n_resamples=500, seed=42)
+    assert (pt1, lo1, hi1) == (pt2, lo2, hi2)
+    assert pt1 == pytest.approx(1.5)
+    assert lo1 == pytest.approx(1.5)
+    assert hi1 == pytest.approx(1.5)
+
+    # Clustered bootstrap determinism
+    clusters = ["c1", "c1", "c2", "c2", "c3", "c3"]
+    cpt1, clo1, chi1 = paired_bootstrap_ci(
+        vals_a, vals_b, ratio_fn, n_resamples=500, seed=99, cluster_ids=clusters
+    )
+    cpt2, clo2, chi2 = paired_bootstrap_ci(
+        vals_a, vals_b, ratio_fn, n_resamples=500, seed=99, cluster_ids=clusters
+    )
+    assert (cpt1, clo1, chi1) == (cpt2, clo2, chi2)
+
+
+def test_check_zero_padded_tokens() -> None:
+    ok_recs = [{"max_token_id": 150000}, {"max_token_id": 200057}]
+    passed, count = check_zero_padded_tokens(ok_recs)
+    assert passed is True
+    assert count == 0
+
+    bad_recs = [{"max_token_id": 150000}, {"max_token_id": 200058}, {"max_token_id": 201000}]
+    passed_bad, count_bad = check_zero_padded_tokens(bad_recs)
+    assert passed_bad is False
+    assert count_bad == 2
