@@ -16,6 +16,7 @@ Exposes pure, network-free functions (`normalize_prompt`, `extract_ngrams`,
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -52,6 +53,58 @@ except ImportError:
     _HAS_DATASKETCH = False
 
 OCR2_MAX_UNIQUE_PROBLEMS = 34_799
+OCR2_PER_SPLIT_UNIQUE_CAP = 25_000
+
+
+def _get_rss_mb() -> float | None:
+    """Return current process VmRSS in MiB on Linux (via /proc/self/status), else None."""
+    status_path = Path("/proc/self/status")
+    if not status_path.exists():
+        return None
+    try:
+        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return round(int(parts[1]) / 1024.0, 1)
+    except OSError:
+        return None
+    return None
+
+
+def _release_arrow_memory() -> None:
+    """Run Python GC and release unused PyArrow memory pool buffers if available."""
+    gc.collect()
+    try:
+        import pyarrow as pa
+
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+
+
+def _log_stage(
+    message: str,
+    heartbeat_path: Path | None = None,
+    status: str | None = None,
+    progress_pct: float | None = None,
+    **extra: Any,
+) -> None:
+    """Emit flushed progress log with RSS and optionally update the heartbeat JSON."""
+    rss_mb = _get_rss_mb()
+    rss_suffix = f" [RSS={rss_mb:.1f} MB]" if rss_mb is not None else ""
+    print(f"[curate_prompts] {message}{rss_suffix}", flush=True)
+    if heartbeat_path is not None and status is not None:
+        payload: dict[str, Any] = {
+            "pid": os.getpid(),
+            "status": status,
+        }
+        if progress_pct is not None:
+            payload["progress_pct"] = progress_pct
+        if rss_mb is not None:
+            payload["rss_mb"] = rss_mb
+        payload.update(extra)
+        write_heartbeat(heartbeat_path, payload)
 
 _FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n?|```")
 _LATEX_BOILERPLATE_RE = re.compile(r"\\(?:text|mathbf|mathrm|textit|textbf|emph)\{([^}]*)\}")
@@ -521,11 +574,12 @@ def _build_ocr2_upstream_lookup(
     hydration_script: Path | None = None,
     hydrated_cache: Path | None = None,
     dry_run: bool = False,
+    heartbeat_path: Path | None = None,
 ) -> tuple[dict[tuple[str, ...], str], list[dict[str, Any]] | None]:
     """Build (dataset, split, index) / (dataset, id) -> question text lookup (datasets 4.x & low-RAM safe).
 
     Streams each upstream dataset and retains ONLY ``question``/``description`` strings
-    (never solutions or test cases) so 13.6 GB RAM CPU Colab stays well under budget.
+    (never solutions or test cases) so 12-13.6 GB RAM CPU Colab stays well under budget.
     """
     if hydrated_cache is not None and hydrated_cache.exists():
         rows: list[dict[str, Any]] = []
@@ -555,6 +609,7 @@ def _build_ocr2_upstream_lookup(
 
     from datasets import load_dataset
     from huggingface_hub import hf_hub_download
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     lookup: dict[tuple[str, ...], str] = {}
@@ -575,11 +630,21 @@ def _build_ocr2_upstream_lookup(
                     if q:
                         lookup[("taco", sp, str(row_idx))] = q
                     row_idx += 1
+                del table
+                pa.default_memory_pool().release_unused()
         except Exception as exc:
             print(f"[curate_prompts] Warning: BAAI/TACO split={sp} hydration partial/skipped: {exc}", flush=True)
+        gc.collect()
+        _log_stage(
+            f"OCR-2 lookup BAAI/TACO split={sp} rows={row_idx} total_keys={len(lookup)}",
+            heartbeat_path=heartbeat_path,
+            status="building_ocr2_lookup",
+            progress_pct=26.0,
+        )
 
     # 2. codeparrot/apps — stream train.jsonl and test.jsonl via hf_hub_download
     for sp in ("train", "test"):
+        split_rows = 0
         try:
             local_jsonl = hf_hub_download(
                 "codeparrot/apps", filename=f"{sp}.jsonl", repo_type="dataset", token=hf_token
@@ -597,39 +662,103 @@ def _build_ocr2_upstream_lookup(
                     if rid:
                         lookup[("apps", sp, rid)] = q
                         lookup[("apps", rid)] = q
+                    split_rows += 1
         except Exception as exc:
             print(f"[curate_prompts] Warning: codeparrot/apps split={sp} skipped: {exc}", flush=True)
+        gc.collect()
+        _log_stage(
+            f"OCR-2 lookup codeparrot/apps split={sp} rows={split_rows} total_keys={len(lookup)}",
+            heartbeat_path=heartbeat_path,
+            status="building_ocr2_lookup",
+            progress_pct=28.0,
+        )
 
-    # 3. deepmind/code_contests — native streaming in datasets 4.8.5
+    # 3. deepmind/code_contests — stream ONLY name & description columns so Arrow never allocates solutions/tests
     for sp in ("train", "valid", "test"):
-        try:
-            ds = load_dataset("deepmind/code_contests", split=sp, streaming=True, token=hf_token)
-            for idx, row in enumerate(ds):
-                q = str(row.get("description", "")).strip()
-                if not q:
+        split_rows = 0
+        for use_cols in (True, False):
+            ds = None
+            try:
+                if use_cols:
+                    ds = load_dataset(
+                        "deepmind/code_contests",
+                        split=sp,
+                        streaming=True,
+                        columns=["name", "description"],
+                        token=hf_token,
+                    )
+                else:
+                    ds = load_dataset("deepmind/code_contests", split=sp, streaming=True, token=hf_token)
+                    try:
+                        ds = ds.select_columns(["name", "description"])
+                    except Exception:
+                        pass
+                for idx, row in enumerate(ds):
+                    q = str(row.get("description", "")).strip()
+                    if not q:
+                        continue
+                    lookup[("code_contests", sp, str(idx))] = q
+                    name = str(row.get("name", "")).strip()
+                    if name:
+                        lookup[("code_contests", name)] = q
+                    split_rows += 1
+                break
+            except Exception as exc:
+                if use_cols and split_rows == 0:
                     continue
-                lookup[("code_contests", sp, str(idx))] = q
-                name = str(row.get("name", "")).strip()
-                if name:
-                    lookup[("code_contests", name)] = q
-        except Exception as exc:
-            print(f"[curate_prompts] Warning: deepmind/code_contests split={sp} skipped: {exc}", flush=True)
+                print(f"[curate_prompts] Warning: deepmind/code_contests split={sp} skipped: {exc}", flush=True)
+                break
+            finally:
+                del ds
+                _release_arrow_memory()
+        _log_stage(
+            f"OCR-2 lookup deepmind/code_contests split={sp} rows={split_rows} total_keys={len(lookup)}",
+            heartbeat_path=heartbeat_path,
+            status="building_ocr2_lookup",
+            progress_pct=31.0,
+        )
 
-    # 4. open-r1/codeforces — native streaming (retains only description string)
+    # 4. open-r1/codeforces — stream ONLY id & description when supported (retains only description string)
     for sp in ("train", "test"):
-        try:
-            ds = load_dataset("open-r1/codeforces", split=sp, streaming=True, token=hf_token)
-            for idx, row in enumerate(ds):
-                q = str(row.get("description", "")).strip()
-                if not q:
+        split_rows = 0
+        for use_cols in (True, False):
+            ds = None
+            try:
+                if use_cols:
+                    ds = load_dataset(
+                        "open-r1/codeforces",
+                        split=sp,
+                        streaming=True,
+                        columns=["id", "description"],
+                        token=hf_token,
+                    )
+                else:
+                    ds = load_dataset("open-r1/codeforces", split=sp, streaming=True, token=hf_token)
+                for idx, row in enumerate(ds):
+                    q = str(row.get("description", "")).strip()
+                    if not q:
+                        continue
+                    lookup[("codeforces", sp, str(idx))] = q
+                    rid = str(row.get("id", idx)).strip()
+                    if rid:
+                        lookup[("codeforces", rid)] = q
+                        lookup[("", rid)] = q
+                    split_rows += 1
+                break
+            except Exception as exc:
+                if use_cols and split_rows == 0:
                     continue
-                lookup[("codeforces", sp, str(idx))] = q
-                rid = str(row.get("id", idx)).strip()
-                if rid:
-                    lookup[("codeforces", rid)] = q
-                    lookup[("", rid)] = q
-        except Exception as exc:
-            print(f"[curate_prompts] Warning: open-r1/codeforces split={sp} skipped: {exc}", flush=True)
+                print(f"[curate_prompts] Warning: open-r1/codeforces split={sp} skipped: {exc}", flush=True)
+                break
+            finally:
+                del ds
+                _release_arrow_memory()
+        _log_stage(
+            f"OCR-2 lookup open-r1/codeforces split={sp} rows={split_rows} total_keys={len(lookup)}",
+            heartbeat_path=heartbeat_path,
+            status="building_ocr2_lookup",
+            progress_pct=33.0,
+        )
 
     return lookup, None
 
@@ -640,6 +769,7 @@ def _load_sources(
     ocr2_hydration_script: Path | None,
     ocr2_hydrated_cache: Path | None,
     dry_run: bool,
+    heartbeat_path: Path | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Stream and normalize all 4 locked Stage 1 prompt sources."""
     if dry_run:
@@ -711,6 +841,12 @@ def _load_sources(
 
     # 1. Nemotron-Post-Training-Dataset-v2 (default config, code split) — gated
     nem_cap = int(target_total * 0.70)
+    _log_stage(
+        f"Loading nvidia/Nemotron-Post-Training-Dataset-v2 (split=code, cap={nem_cap})...",
+        heartbeat_path=heartbeat_path,
+        status="loading_nemotron_v2",
+        progress_pct=15.0,
+    )
     nem_ds = load_dataset(
         "nvidia/Nemotron-Post-Training-Dataset-v2",
         split="code",
@@ -734,6 +870,14 @@ def _load_sources(
             pools["nemotron_v2"].append(rec)
         if len(pools["nemotron_v2"]) >= nem_cap:
             break
+    del nem_ds
+    _release_arrow_memory()
+    _log_stage(
+        f"Loaded Nemotron-v2: single_turn={len(pools['nemotron_v2'])} multi_turn={len(pools['multiturn'])}",
+        heartbeat_path=heartbeat_path,
+        status="building_ocr2_lookup",
+        progress_pct=24.0,
+    )
 
     # 2. nvidia/OpenCodeReasoning-2 (python + cpp) with mandatory upstream hydration
     lookup, prehydrated_rows = _build_ocr2_upstream_lookup(
@@ -741,6 +885,13 @@ def _load_sources(
         hydration_script=ocr2_hydration_script,
         hydrated_cache=ocr2_hydrated_cache,
         dry_run=False,
+        heartbeat_path=heartbeat_path,
+    )
+    _log_stage(
+        f"Hydrating nvidia/OpenCodeReasoning-2 (lookup_keys={len(lookup)})...",
+        heartbeat_path=heartbeat_path,
+        status="hydrating_ocr2",
+        progress_pct=35.0,
     )
     ocr2_raw: list[dict[str, Any]] = []
     if prehydrated_rows is not None:
@@ -748,22 +899,68 @@ def _load_sources(
     else:
         for split_name in ("python", "cpp"):
             ds = load_dataset("nvidia/OpenCodeReasoning-2", split=split_name, streaming=True, token=hf_token)
+            seen_split_keys: set[tuple[str, str, str]] = set()
+            scanned = 0
             for idx, row in enumerate(ds):
-                row_copy = dict(row)
-                row_copy["lang"] = split_name
-                ocr2_raw.append(row_copy)
-                if idx + 1 >= 60_000:
+                scanned = idx + 1
+                ds_name = str(row.get("dataset") or "").strip().lower()
+                up_split = str(row.get("split") or "").strip().lower()
+                raw_index = row.get("index")
+                idx_str = str(raw_index).strip() if raw_index is not None and str(raw_index).strip() != "" else ""
+                if ds_name and up_split and idx_str:
+                    dedup_key = (ds_name, up_split, idx_str)
+                else:
+                    fallback_id = str(row.get("id") or row.get("question_id") or idx).strip()
+                    dedup_key = (ds_name, up_split, fallback_id)
+                if dedup_key in seen_split_keys:
+                    continue
+                seen_split_keys.add(dedup_key)
+                # Keep ONLY tiny metadata fields — NEVER copy r1_generation, qwq_critique, or solution!
+                ocr2_raw.append(
+                    {
+                        "lang": split_name,
+                        "dataset": row.get("dataset"),
+                        "split": row.get("split"),
+                        "index": row.get("index"),
+                        "id": row.get("id"),
+                        "question_id": row.get("question_id"),
+                        "question": row.get("question"),
+                    }
+                )
+                if len(seen_split_keys) >= OCR2_PER_SPLIT_UNIQUE_CAP:
                     break
+                if scanned % 20_000 == 0:
+                    _release_arrow_memory()
+            del ds
+            _release_arrow_memory()
+            _log_stage(
+                f"Streamed OCR-2 split={split_name}: scanned={scanned} unique_kept={len(seen_split_keys)}",
+                heartbeat_path=heartbeat_path,
+                status="hydrating_ocr2",
+                progress_pct=38.0,
+            )
 
     ocr2_hydrated, ocr2_stats = hydrate_ocr2_records(ocr2_raw, lookup, min_hit_rate=0.95)
+    del ocr2_raw, lookup
+    _release_arrow_memory()
     meta["ocr2_hydration"] = ocr2_stats
     for rec in ocr2_hydrated:
         if rec["lang"] == "cpp":
             pools["ocr2_cpp"].append(rec)
         else:
             pools["ocr2_python"].append(rec)
+    del ocr2_hydrated
+    gc.collect()
+    _log_stage(
+        f"Hydrated OCR-2: python={len(pools['ocr2_python'])} cpp={len(pools['ocr2_cpp'])} "
+        f"hit_rate={ocr2_stats['hit_rate']:.4f} unique={ocr2_stats['unique_problems']}",
+        heartbeat_path=heartbeat_path,
+        status="loading_magicoder",
+        progress_pct=42.0,
+    )
 
     # 3. ise-uiuc/Magicoder-OSS-Instruct-75K
+    mag_cap = int(target_total * 0.50)
     mag_ds = load_dataset("ise-uiuc/Magicoder-OSS-Instruct-75K", split="train", streaming=True, token=hf_token)
     for idx, row in enumerate(mag_ds):
         problem = str(row.get("problem") or row.get("instruction") or "").strip()
@@ -778,10 +975,19 @@ def _load_sources(
                 "messages": [{"role": "user", "content": problem}],
             }
         )
-        if len(pools["magicoder"]) >= int(target_total * 0.50):
+        if len(pools["magicoder"]) >= mag_cap:
             break
+    del mag_ds
+    _release_arrow_memory()
+    _log_stage(
+        f"Loaded Magicoder: rows={len(pools['magicoder'])}",
+        heartbeat_path=heartbeat_path,
+        status="loading_codefeedback",
+        progress_pct=47.0,
+    )
 
     # 4. m-a-p/Code-Feedback (multi-turn coding/debugging)
+    mt_cap = int(target_total * 0.50)
     cf_ds = load_dataset("m-a-p/Code-Feedback", split="train", streaming=True, token=hf_token)
     for idx, row in enumerate(cf_ds):
         msgs = _extract_user_only_messages(row.get("messages") or row.get("conversations") or [])
@@ -796,8 +1002,11 @@ def _load_sources(
                 "messages": msgs,
             }
         )
-        if len(pools["multiturn"]) >= int(target_total * 0.50):
+        if len(pools["multiturn"]) >= mt_cap:
             break
+    del cf_ds
+    _release_arrow_memory()
+    _log_stage(f"Loaded Code-Feedback: total_multiturn={len(pools['multiturn'])}")
 
     return dict(pools), meta
 
@@ -850,7 +1059,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run:
         hf_token = load_hf_token("HF_TOKEN")
 
-    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "loading_eval_corpus", "progress_pct": 5.0})
+    _log_stage(
+        "Loading eval decontamination corpus (HumanEval+, MBPP+, LiveCodeBench release_v6)...",
+        heartbeat_path=heartbeat_path,
+        status="loading_eval_corpus",
+        progress_pct=5.0,
+    )
     eval_texts, markers, eval_counts = _load_eval_contamination_corpus(hf_token, dry_run=args.dry_run)
     eval_index = build_contamination_index(
         eval_texts,
@@ -859,27 +1073,44 @@ def main(argv: list[str] | None = None) -> int:
         jaccard_threshold=0.70,
         titles_or_entrypoints=markers,
     )
+    del eval_texts, markers
+    gc.collect()
+    _log_stage(f"Built eval contamination index: {eval_counts}")
 
-    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "loading_sources", "progress_pct": 20.0})
     pools, source_meta = _load_sources(
         hf_token=hf_token,
         target_total=target_total,
         ocr2_hydration_script=args.ocr2_hydration_script,
         ocr2_hydrated_cache=args.ocr2_hydrated_cache,
         dry_run=args.dry_run,
+        heartbeat_path=heartbeat_path,
     )
 
     # Combine all pools for strict pre-sampling cross-source dedup & eval decontam
-    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "deduplicating", "progress_pct": 45.0})
     all_candidates: list[dict[str, Any]] = []
     for bucket, recs in pools.items():
         for r in recs:
             r["_bucket"] = bucket
             all_candidates.append(r)
+    del pools
+    gc.collect()
 
+    _log_stage(
+        f"Deduplicating {len(all_candidates)} candidate records...",
+        heartbeat_path=heartbeat_path,
+        status="deduplicating",
+        progress_pct=55.0,
+    )
     deduped, dedup_stats = deduplicate_records(all_candidates, jaccard_threshold=0.85, num_perm=128)
+    del all_candidates
+    gc.collect()
 
-    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "decontaminating", "progress_pct": 65.0})
+    _log_stage(
+        f"Decontaminating {len(deduped)} deduped records (dropped={dedup_stats['input_count'] - dedup_stats['kept_count']})...",
+        heartbeat_path=heartbeat_path,
+        status="decontaminating",
+        progress_pct=70.0,
+    )
     clean_by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
     decontam_drops: dict[str, int] = defaultdict(int)
     for rec in deduped:
@@ -889,6 +1120,8 @@ def main(argv: list[str] | None = None) -> int:
             decontam_drops[reason or "unknown"] += 1
             continue
         clean_by_bucket[rec["_bucket"]].append(rec)
+    del deduped
+    gc.collect()
 
     # Carve out heldout_multiturn_200.jsonl from clean multi-turn pool BEFORE train sampling
     mt_pool = clean_by_bucket["multiturn"]
@@ -937,7 +1170,12 @@ def main(argv: list[str] | None = None) -> int:
     rng.shuffle(train_records)
 
     # Final Gate G1.1 Verification Audit (re-verify 0 hits across eval + heldout)
-    write_heartbeat(heartbeat_path, {"pid": os.getpid(), "status": "verifying_g1_1", "progress_pct": 85.0})
+    _log_stage(
+        f"Verifying Gate G1.1 on {len(train_records)} train + {len(heldout_records)} heldout records...",
+        heartbeat_path=heartbeat_path,
+        status="verifying_g1_1",
+        progress_pct=85.0,
+    )
     post_eval_hits = 0
     post_heldout_hits = 0
     ocr2_placeholders = 0
@@ -994,6 +1232,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Atomic sync to Drive
+    _log_stage(
+        f"Writing outputs and syncing to {args.drive_root / 'data'}...",
+        heartbeat_path=heartbeat_path,
+        status="writing_outputs",
+        progress_pct=92.0,
+    )
     local_stage_dir = Path(tempfile.mkdtemp(prefix="stage1_out_", dir=str(LOCAL_WORK) if LOCAL_WORK.exists() else None))
     drive_data_dir = args.drive_root / "data"
     try:
