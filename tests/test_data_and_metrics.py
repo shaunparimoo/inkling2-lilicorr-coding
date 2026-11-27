@@ -177,6 +177,60 @@ def test_hydrate_ocr2_records_dataset_split_index_lookup() -> None:
     assert "valid bracket sequences" in hydrated[2]["messages"][0]["content"]
 
 
+def test_hydrate_ocr2_records_deduplicates_on_question_id_not_per_row_id() -> None:
+    # Regression test: in live OCR-2, `id` is a per-solution MD5 while `question_id`
+    # (and `(dataset, split, index)`) identifies the unique problem across python & cpp splits.
+    raw_rows = [
+        {
+            "dataset": "taco",
+            "split": "train",
+            "index": "20120",
+            "id": "per_row_solution_md5_python_1111",
+            "question_id": "shared_problem_md5_aaaa",
+            "lang": "python",
+            "question": "-",
+        },
+        {
+            "dataset": "taco",
+            "split": "train",
+            "index": "20120",
+            "id": "per_row_solution_md5_cpp_2222",
+            "question_id": "shared_problem_md5_aaaa",
+            "lang": "cpp",
+            "question": "-",
+        },
+        {
+            # No question_id: must deduplicate on (dataset, split, index) instead of per-row id
+            "dataset": "apps",
+            "split": "test",
+            "index": "99",
+            "id": "per_row_solution_md5_python_3333",
+            "lang": "python",
+            "question": "-",
+        },
+        {
+            "dataset": "apps",
+            "split": "test",
+            "index": "99",
+            "id": "per_row_solution_md5_cpp_4444",
+            "lang": "cpp",
+            "question": "-",
+        },
+    ]
+    lookup = {
+        ("taco", "train", "20120"): "Given a tree with N vertices, compute the diameter in linear time.",
+        ("apps", "test", "99"): "Compute the shortest path in a grid with obstacles using BFS.",
+    }
+
+    hydrated, stats = hydrate_ocr2_records(raw_rows, lookup, min_hit_rate=0.95)
+    assert len(hydrated) == 2
+    assert stats["unique_problems"] == 2
+    assert stats["dropped_cross_split_dup_pid"] == 2
+    assert stats["hit_rate"] == 1.0
+    assert hydrated[0]["problem_id"] == "taco:shared_problem_md5_aaaa"
+    assert hydrated[1]["problem_id"] == "apps:test:99"
+
+
 # ---------------------------------------------------------------------------
 # 2. src/generate_traces.py
 # ---------------------------------------------------------------------------

@@ -53,7 +53,7 @@ except ImportError:
     _HAS_DATASKETCH = False
 
 OCR2_MAX_UNIQUE_PROBLEMS = 34_799
-OCR2_PER_SPLIT_UNIQUE_CAP = 25_000
+OCR2_PER_SPLIT_UNIQUE_CAP = 15_000
 
 
 def _get_rss_mb() -> float | None:
@@ -373,6 +373,33 @@ def _is_placeholder_question(text: str | None) -> bool:
     return len(s) < 15 or s in {"-", "N/A", "n/a", "none", "null", "?"}
 
 
+def _ocr2_problem_key(row: dict[str, Any], row_idx: int) -> str:
+    """Build canonical OCR-2 problem key so multiple solutions to the same problem deduplicate.
+
+    In live `nvidia/OpenCodeReasoning-2`, `row["id"]` is a per-solution/per-row MD5, whereas
+    `row["question_id"]` and `(dataset, split, index)` identify the unique underlying problem.
+    Priority order:
+      1. `question_id` (prefixed with `dataset_name:` when present)
+      2. `(dataset_name, split, index)` when both `split` and `index` are non-empty
+      3. `id` (prefixed with `dataset_name:` when present) — fallback for legacy/minimal rows
+      4. `row_{row_idx}`
+    """
+    dataset_name = str(row.get("dataset") or row.get("source") or "").strip().lower()
+    upstream_split = str(row.get("split") or "").strip().lower()
+    raw_index = row.get("index")
+    index_str = str(raw_index).strip() if raw_index is not None and str(raw_index).strip() != "" else ""
+    question_id = str(row.get("question_id") or "").strip()
+    raw_id = str(row.get("id") or "").strip()
+
+    if question_id:
+        return f"{dataset_name}:{question_id}" if dataset_name else question_id
+    if index_str and upstream_split:
+        return f"{dataset_name}:{upstream_split}:{index_str}" if dataset_name else f"{upstream_split}:{index_str}"
+    if raw_id:
+        return f"{dataset_name}:{raw_id}" if dataset_name else raw_id
+    return f"row_{row_idx}"
+
+
 def hydrate_ocr2_records(
     raw_rows: Iterable[dict[str, Any]],
     upstream_lookup: dict[tuple[str, ...], str],
@@ -404,31 +431,29 @@ def hydrate_ocr2_records(
         upstream_split = str(row.get("split") or "").strip().lower()
         raw_index = row.get("index")
         index_str = str(raw_index).strip() if raw_index is not None and str(raw_index).strip() != "" else ""
-        raw_id = str(row.get("id") or row.get("question_id") or "").strip()
+        question_id = str(row.get("question_id") or "").strip()
+        raw_id = str(row.get("id") or "").strip()
+        lookup_id = raw_id or question_id
 
-        if dataset_name and raw_id:
-            problem_key = f"{dataset_name}:{raw_id}"
-        elif dataset_name and upstream_split and index_str:
-            problem_key = f"{dataset_name}:{upstream_split}:{index_str}"
-        elif raw_id:
-            problem_key = raw_id
-        else:
-            problem_key = f"row_{idx}"
+        problem_key = _ocr2_problem_key(row, idx)
 
         q_text = row.get("question") or row.get("input") or ""
         if _is_placeholder_question(q_text):
             # Primary live OCR-2 join key: (dataset, split, str(index))
             if dataset_name and upstream_split and index_str:
                 q_text = upstream_lookup.get((dataset_name, upstream_split, index_str), "")
-            # Fallback 1: (dataset, raw_id)
-            if _is_placeholder_question(q_text) and raw_id:
-                q_text = upstream_lookup.get((dataset_name, raw_id), "")
-            # Fallback 2: (dataset, str(index))
+            # Fallback 1: (dataset, lookup_id)
+            if _is_placeholder_question(q_text) and lookup_id:
+                q_text = upstream_lookup.get((dataset_name, lookup_id), "")
+            # Fallback 2: (dataset, question_id) if distinct from raw_id
+            if _is_placeholder_question(q_text) and question_id and question_id != lookup_id:
+                q_text = upstream_lookup.get((dataset_name, question_id), "")
+            # Fallback 3: (dataset, str(index))
             if _is_placeholder_question(q_text) and index_str:
                 q_text = upstream_lookup.get((dataset_name, index_str), "")
-            # Fallback 3: id-only key
-            if _is_placeholder_question(q_text) and raw_id:
-                q_text = upstream_lookup.get(("", raw_id), "")
+            # Fallback 4: id-only key
+            if _is_placeholder_question(q_text) and lookup_id:
+                q_text = upstream_lookup.get(("", lookup_id), "")
 
         if _is_placeholder_question(q_text):
             dropped_placeholder += 1
@@ -897,24 +922,20 @@ def _load_sources(
     if prehydrated_rows is not None:
         ocr2_raw = prehydrated_rows
     else:
+        seen_global_keys: set[str] = set()
+        global_row_idx = 0
         for split_name in ("python", "cpp"):
             ds = load_dataset("nvidia/OpenCodeReasoning-2", split=split_name, streaming=True, token=hf_token)
-            seen_split_keys: set[tuple[str, str, str]] = set()
+            split_kept = 0
             scanned = 0
             for idx, row in enumerate(ds):
                 scanned = idx + 1
-                ds_name = str(row.get("dataset") or "").strip().lower()
-                up_split = str(row.get("split") or "").strip().lower()
-                raw_index = row.get("index")
-                idx_str = str(raw_index).strip() if raw_index is not None and str(raw_index).strip() != "" else ""
-                if ds_name and up_split and idx_str:
-                    dedup_key = (ds_name, up_split, idx_str)
-                else:
-                    fallback_id = str(row.get("id") or row.get("question_id") or idx).strip()
-                    dedup_key = (ds_name, up_split, fallback_id)
-                if dedup_key in seen_split_keys:
+                global_row_idx += 1
+                dedup_key = _ocr2_problem_key(row, global_row_idx)
+                if dedup_key in seen_global_keys:
                     continue
-                seen_split_keys.add(dedup_key)
+                seen_global_keys.add(dedup_key)
+                split_kept += 1
                 # Keep ONLY tiny metadata fields — NEVER copy r1_generation, qwq_critique, or solution!
                 ocr2_raw.append(
                     {
@@ -927,14 +948,15 @@ def _load_sources(
                         "question": row.get("question"),
                     }
                 )
-                if len(seen_split_keys) >= OCR2_PER_SPLIT_UNIQUE_CAP:
+                if split_kept >= OCR2_PER_SPLIT_UNIQUE_CAP:
                     break
                 if scanned % 20_000 == 0:
                     _release_arrow_memory()
             del ds
             _release_arrow_memory()
             _log_stage(
-                f"Streamed OCR-2 split={split_name}: scanned={scanned} unique_kept={len(seen_split_keys)}",
+                f"Streamed OCR-2 split={split_name}: scanned={scanned} unique_kept={split_kept} "
+                f"total_global_unique={len(seen_global_keys)}",
                 heartbeat_path=heartbeat_path,
                 status="hydrating_ocr2",
                 progress_pct=38.0,
@@ -943,6 +965,34 @@ def _load_sources(
     ocr2_hydrated, ocr2_stats = hydrate_ocr2_records(ocr2_raw, lookup, min_hit_rate=0.95)
     del ocr2_raw, lookup
     _release_arrow_memory()
+
+    # Persist local hydrated cache for instant re-runs via --ocr2-hydrated-cache
+    if prehydrated_rows is None and LOCAL_WORK.exists():
+        cache_path = LOCAL_WORK / "ocr2_hydrated_cache.jsonl"
+        try:
+            with cache_path.open("w", encoding="utf-8") as cf:
+                for rec in ocr2_hydrated:
+                    raw_msg = str(rec["messages"][0]["content"])
+                    if raw_msg.startswith("Solve the following competitive programming problem in ") and "\n\n" in raw_msg:
+                        raw_q = raw_msg.split("\n\n", 1)[1]
+                    else:
+                        raw_q = raw_msg
+                    cf.write(
+                        json.dumps(
+                            {
+                                "id": rec["id"],
+                                "question_id": rec["problem_id"],
+                                "lang": rec["lang"],
+                                "question": raw_q,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            _log_stage(f"Wrote OCR-2 hydrated cache ({len(ocr2_hydrated)} rows) to {cache_path}")
+        except OSError as exc:
+            print(f"[curate_prompts] Warning: could not write OCR-2 hydrated cache {cache_path}: {exc}", flush=True)
+
     meta["ocr2_hydration"] = ocr2_stats
     for rec in ocr2_hydrated:
         if rec["lang"] == "cpp":
