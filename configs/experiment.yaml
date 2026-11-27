@@ -1,0 +1,246 @@
+# Single source of truth for the Inkling-2-Mini Coding LiLiCorr Experiment.
+# Aligned 1:1 with docs/refined_experiment_plan.md.
+
+project:
+  name: inkling2-lilicorr-coding
+  seed: 42
+
+paths:
+  drive_root: /content/drive/MyDrive/inkling2_lilicorr_exp
+  local_work: /content/work
+  local_logs: /content/logs
+  hf_home: /content/work/hf_cache
+  wheelhouse_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/wheelhouse_cu128
+  prompts_file: /content/drive/MyDrive/inkling2_lilicorr_exp/data/coding_prompts_100k.jsonl
+  heldout_multiturn_file: /content/drive/MyDrive/inkling2_lilicorr_exp/data/heldout_multiturn_200.jsonl
+  heldout_multiturn_canonical: /content/drive/MyDrive/inkling2_lilicorr_exp/data/heldout_multiturn_200_canonical.jsonl
+  lcb_self_repair_canonical: /content/drive/MyDrive/inkling2_lilicorr_exp/data/lcb_self_repair_100_canonical.jsonl
+  traces_drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/traces
+  traces_local_dir: /content/work/traces
+  checkpoints_drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/checkpoints
+  checkpoints_local_dir: /content/work/checkpoints
+  final_export_drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/checkpoints/final_lilicorr_export
+  final_export_local_dir: /content/work/final_lilicorr_export
+  benchmarks_drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/benchmarks
+  audits_drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/audits
+  patches_drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/patches
+
+model:
+  id: thinkingmachines/Inkling-2-Mini
+  architecture: Inkling2ForConditionalGeneration
+  hidden_size: 2304
+  vocab_size: 201024
+  unpadded_vocab_size: 200058
+  final_logit_softcapping: 30.0
+  total_physical_layers: 24
+  total_logical_visits: 48
+  loop_config:
+    core_start: 6
+    core_end: 18
+    num_passes: 3
+  target_layer_ids: [5, 23, 41, 48]
+  reasoning_parser: inkling
+  reasoning_effort: high
+  reasoning_effort_fallback: medium
+  reasoning_effort_values:
+    none: 0.0
+    minimal: 0.1
+    low: 0.2
+    medium: 0.7
+    high: 0.9
+    xhigh: 0.99
+
+speculative:
+  dflash_block_size: 8
+  num_speculative_tokens: 7
+  k_sweep: [3, 5, 7]
+  concurrency_sweep: [1, 4, 8]
+  runs:
+    run_a_ar:
+      label: Run A (AR Baseline)
+      speculative_config: null
+    run_b_dspark:
+      label: Run B (Official Bundled DSpark)
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 7
+        draft_sample_method: probabilistic
+        enable_adaptive_verification: false
+    run_c_lilicorr:
+      label: Run C (Custom Coding LiLiCorr)
+      speculative_config:
+        method: lilicorr
+        model: /content/work/final_lilicorr_export
+        num_speculative_tokens: 7
+        draft_sample_method: probabilistic
+
+vllm_server:
+  host: 127.0.0.1
+  port: 8000
+  health_url: http://127.0.0.1:8000/health
+  metrics_url: http://127.0.0.1:8000/metrics
+  locked_flags:
+    limit_mm_per_prompt: '{"image": 0}'
+    reasoning_parser: inkling
+    max_model_len: 8192
+    gpu_memory_utilization: 0.85
+    enable_prefix_caching: true
+    enable_chunked_prefill: true
+    kv_cache_dtype: auto
+    compilation_config: '{"cudagraph_mode": "PIECEWISE"}'
+    disable_log_requests: true
+    seed: 42
+  startup_timeout_s: 420
+  teardown_max_vram_mib: 500
+  teardown_grace_s: 15.0
+
+hardware_routing:
+  skus:
+    G4:
+      expected_sku: RTX PRO 6000
+      arch: sm_120
+      vram_gb: 96
+      cu_per_hour: 8.7
+    H100:
+      expected_sku: H100
+      arch: sm_90
+      vram_gb: 80
+      cu_per_hour: 18.0
+    CPU:
+      expected_sku: CPU
+      arch: cpu
+      vram_gb: 0
+      cu_per_hour: 0.2
+  stage_assignment:
+    stage_0_setup: G4
+    stage_0_g04_check: H100
+    stage_1_curate: CPU
+    stage_2_baselines: G4
+    stage_3_traces: G4
+    stage_4_train_option_a: H100
+    stage_4_train_option_a_fallback: G4
+    stage_4_train_option_c_fallback: G4
+    stage_5_eval: G4
+
+dataset:
+  total_prompts: 100000
+  heldout_multiturn_count: 200
+  sources:
+    nemotron_v2_code:
+      hf_repo: nvidia/Nemotron-Post-Training-Dataset-v2
+      config: SFT
+      split: code
+      gated: true
+      weight: 0.35
+      target_count: 35000
+    opencodereasoning_2:
+      hf_repo: nvidia/OpenCodeReasoning-2
+      splits: [python, cpp]
+      gated: false
+      requires_upstream_hydration: true
+      hydration_min_hit_rate: 0.95
+      weight: 0.20
+      target_count: 20000
+      per_lang_target:
+        python: 10000
+        cpp: 10000
+    magicoder_oss_instruct:
+      hf_repo: ise-uiuc/Magicoder-OSS-Instruct-75K
+      split: train
+      gated: false
+      weight: 0.25
+      target_count: 25000
+    multiturn_coding:
+      primary_hf_repo: m-a-p/Code-Feedback
+      supplement_hf_repos:
+        - nvidia/Nemotron-Post-Training-Dataset-v2
+      gated: false
+      weight: 0.20
+      target_count: 20000
+  dedup_and_decontam:
+    minhash_num_perm: 128
+    internal_jaccard_threshold: 0.80
+    eval_jaccard_threshold: 0.70
+    eval_ngram_size: 10
+    eval_benchmarks:
+      - evalplus/humanevalplus
+      - evalplus/mbppplus
+      - livecodebench/code_generation_lite
+
+trace_generation:
+  engine: offline_vllm_pure_ar
+  max_num_seqs: 128
+  gpu_memory_utilization: 0.90
+  max_model_len: 8192
+  max_tokens: 6144
+  temperature: 1.0
+  shard_size_prompts: 2500
+  parquet_compression: zstd
+  max_pilot_truncation_rate: 0.15
+  max_degenerate_drop_rate: 0.03
+  soft_stop_hours: 20.0
+
+training:
+  projector_type: lilicorr
+  dflash_block_size: 8
+  target_layer_ids: [5, 23, 41, 48]
+  ce_weight: 0.25
+  distractor_weight: 0.25
+  hinge_loss_enabled: true
+  chunked_lm_head_tokens: 1024
+  global_batch_size: 128
+  h100_micro_batch_size: 2
+  h100_grad_accum_steps: 64
+  g4_micro_batch_size: 4
+  g4_grad_accum_steps: 32
+  optimizer:
+    type: adamw
+    betas: [0.9, 0.95]
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    lr_schedule: cosine
+    warmup_ratio: 0.04
+    peak_lr: 4.0e-4
+  checkpointing:
+    save_every_steps_25k: 100
+    save_every_steps_100k: 250
+    max_checkpoint_bytes: 10737418240  # 10 GiB hard assert (draft-only ~6.3 GB)
+    keep_latest: 2
+    soft_stop_hours: 20.0
+
+gates:
+  gate_0:
+    name: Setup, Audit & Stage 1
+    gpu_hours_est: 2.7
+    cu_est: 25
+    required_arches: [sm_90, sm_120]
+    min_tap_cosine_sim: 0.999
+    h100_option_a_max_vram_gb: 74.0
+    h100_option_a_min_tok_per_s: 6000
+    g4_option_a_max_vram_gb: 80.0
+    g4_option_a_min_tok_per_s: 3500
+    option_c_trigger_min_tok_per_s: 2500
+  gate_1:
+    name: 5K Signal Pilot
+    traces: 5000
+    epochs: 1
+    gpu_hours_est: 5.1
+    cu_est: 50
+  gate_2:
+    name: Primary Target Milestone (25K x 2 ep)
+    traces: 25000
+    epochs: 2
+    gpu_hours_est: 32.0
+    cumulative_gpu_hours_est: 39.8
+    cu_est: 318
+    cumulative_cu_est: 393
+  gate_3:
+    name: Optional Full Scale (100K x 2-3 ep)
+    traces: 100000
+    epochs: 3
+    gpu_hours_est_min: 56.0
+    gpu_hours_est_max: 64.0
+    cumulative_gpu_hours_min: 96.0
+    cumulative_gpu_hours_max: 104.0
+    cu_est_min: 642
+    cu_est_max: 786

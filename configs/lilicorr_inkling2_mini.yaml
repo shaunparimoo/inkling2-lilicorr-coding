@@ -1,0 +1,121 @@
+# LiLiCorr / DFlash Speculative Decoding Training Config for thinkingmachines/Inkling-2-Mini
+# Reference: refined_experiment_plan.md (Sections 3, 4, 5, Stage 4)
+#
+# NOTE: Keys marked `# STAGE-0-VERIFY` must be confirmed against the cloned
+# `NVIDIA/Model-Optimizer` repository (e.g., `modelopt_recipes/general/speculative_decoding/lilicorr.yaml`
+# and `modelopt/torch/speculative/config.py`) during Stage 0 (`stage0_inspect.py`).
+
+experiment:
+  name: inkling2_mini_lilicorr_coding
+  seed: 42
+  drive_root: /content/drive/MyDrive/inkling2_lilicorr_exp
+  local_work_dir: /content/work
+
+target_model:
+  model_name_or_path: thinkingmachines/Inkling-2-Mini
+  # STAGE-0-VERIFY: confirm AutoModelForMultimodalLM vs Inkling2ForConditionalGeneration loader class
+  auto_model_class: AutoModelForMultimodalLM
+  torch_dtype: bfloat16
+  use_cache: false
+  delete_vision_tower: true          # Delete vision_tower / visual immediately to reclaim VRAM
+  disable_gradient_checkpointing: true
+  freeze_all_parameters: true
+  # Looped MoE (24 physical layers -> 48 logical visits; Visit 48 is post-language_model.norm)
+  hidden_size: 2304
+  vocab_size: 201024
+  unpadded_vocab_size: 200058
+  final_logit_softcapping: 30.0
+  # STAGE-0-VERIFY: confirm exact tap visit boundary alignment vs vLLM SupportsEagle3 in Gate G0.3
+  tap_visits: [5, 23, 41, 48]
+  target_layer_ids: [5, 23, 41, 48]
+
+drafter:
+  # STAGE-0-VERIFY: confirm exact ModelOpt DFlashConfig / lilicorr key names in NVIDIA/Model-Optimizer
+  speculative_method: dflash
+  projector_type: lilicorr           # DFlash + 2-layer LiLiCorr lattice correlator (arXiv:2608.20530)
+  dflash_block_size: 8               # Locked for k=7 (strict 1:1 parity with bundled DSpark)
+  num_speculative_tokens: 7          # k <= dflash_block_size - 1
+  hidden_size: 2304
+  target_layer_ids: [5, 23, 41, 48]
+  num_draft_layers: 5                # STAGE-0-VERIFY: confirm default DFlash draft depth in lilicorr.yaml
+  correlator_num_layers: 2           # 2-layer LiLiCorr lattice correlator
+  correlator_top_k: 64               # STAGE-0-VERIFY: confirm lattice candidate top-K in lilicorr.yaml
+  share_embed_tokens: true           # Share frozen target embed_tokens
+  share_lm_head: true                # Share frozen target lm_head (never save target weights in draft ckpt)
+  init_from_scratch: true            # Do NOT warm-start from mtp.safetensors unless G0 confirms 1:1 schema
+  torch_dtype: bfloat16
+
+numerics:
+  # Mandatory FP32 soft-cap-before-mask contract (Section 5.2):
+  # 1. lm_head(h).float()
+  # 2. 30.0 * tanh(x / 30.0)
+  # 3. x[..., 200058:] = -inf
+  softcap_in_fp32: true
+  final_logit_softcapping: 30.0
+  vocab_size: 201024
+  unpadded_vocab_size: 200058
+  enforce_right_padding: true        # Causal conv1d leaks left-padding into real tokens
+
+loss:
+  # STAGE-0-VERIFY: confirm exact ModelOpt loss weight key names in lilicorr.yaml
+  kl_loss_type: decay                # STAGE-0-VERIFY: "decay" vs "dpace" per ModelOpt lilicorr.yaml
+  kl_weight: 1.0
+  ce_weight: 0.25
+  distractor_weight: 0.25
+  hinge_loss: true
+  hinge_margin: 1.0                  # STAGE-0-VERIFY: confirm default hinge margin in ModelOpt
+  chunk_size: 1024                   # Chunked lm_head + FP32 soft-cap + KL (< 3.5 GB hard VRAM cap)
+  anchor_positions_per_seq: 512      # Slice hidden states to sampled assistant anchors BEFORE lm_head
+  mask_prompt_tokens: true           # Loss masked to -100 on user/system prompt tokens
+  unmask_reasoning_tokens: true      # Keep <|content_thinking|>, <|content_text|>, <|end_message|> unmasked
+
+data:
+  traces_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/traces
+  max_seq_len: 4096                  # Truncate/pack window for Stage 4 online training
+  max_prompts_gate2: 25000           # Primary Gate 2 milestone (25K x 2 ep = 391 steps)
+  max_prompts_gate3: 100000          # Optional Gate 3 full scale (100K x 2-3 ep)
+  num_workers: 2
+  pin_memory: true
+
+optimizer:
+  type: adamw
+  lr: 4.0e-4                         # STAGE-0-VERIFY: confirm peak LR (3e-4 to 6e-4) in lilicorr.yaml
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  lr_scheduler: cosine
+  warmup_ratio: 0.04                 # 3-5% linear warmup
+  min_lr_ratio: 0.1
+
+training:
+  epochs: 2                          # Gate 2 primary target: 25K x 2 epochs (~391 optimizer steps)
+  global_batch_size: 128             # Locked effective batch size = 128 across H100 and G4
+  # Primary Option A: H100 SXM5 (80 GB HBM3, sm_90)
+  h100_profile:
+    expected_sku: H100
+    micro_batch_size: 2
+    grad_accum: 64                   # 2 * 64 = 128
+    max_vram_gb: 74.0                # Gate G0.4 / G4.2 hard ceiling (~6+ GB headroom)
+  # Fallback Option A: RTX PRO 6000 Blackwell (96 GB GDDR7, sm_120)
+  g4_fallback_profile:
+    expected_sku: RTX PRO 6000
+    micro_batch_size: 4
+    grad_accum: 32                   # 4 * 32 = 128
+    max_vram_gb: 80.0                # Gate G0.4 ceiling (85 GB hard OOM trigger)
+  # Default active settings (overridable by CLI flags)
+  micro_batch_size: 2
+  grad_accum: 64
+  heartbeat_every_steps: 10
+  log_every_steps: 5
+  soft_stop_hours: 20.0              # 4h safety margin before Colab Pro+ 24h hard kill
+
+checkpointing:
+  draft_only: true                   # CRITICAL: exclude frozen target weights from checkpoints!
+  limit: 2                           # Keep only 2 newest checkpoints in Drive & local NVMe
+  every_steps: 100                   # 100 steps for 25K runs (~2 ckpts/ep); set 250 for 100K runs
+  every_steps_100k: 250
+  max_checkpoint_bytes: 10737418240  # Hard < 10 GB guard (prevents accidental 26-59 GB target save)
+  local_dir: /content/work/checkpoints
+  drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/checkpoints
+  export_dir_name: final_lilicorr_export

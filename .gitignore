@@ -1,0 +1,28 @@
+# Secrets & credentials
+.env
+*.secret
+*.key
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Experiment data, checkpoints, traces & wheelhouses
+checkpoints/
+traces/
+wheelhouse*/
+*.parquet
+*.safetensors
+
+# Colab / Jupyter
+/content/
+.ipynb_checkpoints/

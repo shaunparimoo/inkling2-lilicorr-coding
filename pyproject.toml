@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkling2-lilicorr-coding"
+version = "0.1.0"
+description = "Coding-specialized LiLiCorr speculative decoding drafter for thinkingmachines/Inkling-2-Mini"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+    "torch>=2.7.0",
+    "datasets>=3.0.0",
+    "pyarrow>=18.0.0",
+    "datasketch>=1.6.5",
+    "aiohttp>=3.10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra -q"
