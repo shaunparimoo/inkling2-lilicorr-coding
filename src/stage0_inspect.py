@@ -783,6 +783,9 @@ def _check_hf_quantization_and_logit_sanity(
             nonfinite_param_names.append(name)
 
     with torch.no_grad():
+        lm_weight = getattr(lm_head, "weight", None)
+        if lm_weight is not None:
+            sample_hidden = sample_hidden.to(device=lm_weight.device, dtype=lm_weight.dtype)
         raw_logits = lm_head(sample_hidden)
         soft_logits = apply_softcap_and_vocab_mask(
             raw_logits,

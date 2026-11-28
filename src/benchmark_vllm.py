@@ -43,6 +43,97 @@ except ImportError:  # Allow lightweight benchmark/test environments without tor
 
 LOGGER = logging.getLogger("benchmark_vllm")
 
+DEFAULT_CUDAGRAPH_MODE = "FULL_AND_PIECEWISE"
+VALID_LILICORR_K_VALUES = (3, 5, 7)
+
+
+def build_vllm_serve_command(
+    *,
+    arm: str,
+    model_id: str = "thinkingmachines/Inkling-2-Mini",
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    max_model_len: int = 8192,
+    gpu_memory_utilization: float = 0.85,
+    seed: int = 42,
+    cudagraph_mode: str = DEFAULT_CUDAGRAPH_MODE,
+    num_speculative_tokens: int = 7,
+    draft_model: str | Path | None = None,
+) -> list[str]:
+    """Build the canonical Gate G0.2-locked ``vllm serve`` command for Run A/B/C.
+
+    All three arms default to ``FULL_AND_PIECEWISE`` CUDA graph mode for apples-to-apples
+    throughput comparison on RTX PRO 6000 Blackwell.
+    """
+    cmd = [
+        "vllm",
+        "serve",
+        model_id,
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--limit-mm-per-prompt",
+        json.dumps({"image": 0}),
+        "--reasoning-parser",
+        "inkling",
+        "--max-model-len",
+        str(max_model_len),
+        "--gpu-memory-utilization",
+        str(gpu_memory_utilization),
+        "--enable-prefix-caching",
+        "--enable-chunked-prefill",
+        "--kv-cache-dtype",
+        "auto",
+        "--disable-log-requests",
+        "--seed",
+        str(seed),
+        "--compilation-config",
+        json.dumps({"cudagraph_mode": cudagraph_mode}),
+    ]
+    if arm == "run_a_ar":
+        return cmd
+    if arm == "run_b_dspark":
+        spec_cfg = {
+            "method": "dspark",
+            "num_speculative_tokens": int(num_speculative_tokens),
+            "draft_sample_method": "probabilistic",
+            "enable_adaptive_verification": False,
+        }
+        cmd.extend(["--speculative-config", json.dumps(spec_cfg)])
+        return cmd
+    if arm == "run_c_lilicorr":
+        if not draft_model:
+            raise ValueError("Run C (run_c_lilicorr) requires --draft-model <draft_ckpt_dir>.")
+        k = int(num_speculative_tokens)
+        if k not in VALID_LILICORR_K_VALUES:
+            raise ValueError(
+                f"Run C num_speculative_tokens={k} must be in {VALID_LILICORR_K_VALUES}."
+            )
+        spec_cfg = {
+            "method": "lilicorr",
+            "model": str(draft_model),
+            "num_speculative_tokens": k,
+        }
+        cmd.extend(["--speculative-config", json.dumps(spec_cfg)])
+        return cmd
+    raise ValueError(f"Unknown benchmark arm: {arm!r}")
+
+
+def verify_lilicorr_patch_active(vllm_root: Path | None = None) -> dict[str, Any]:
+    """Verify the Stage 5 vLLM LiLiCorr serving patch is active before Run C."""
+    from patches.apply_vllm_lilicorr_patch import check_patch, detect_vllm_root
+
+    root = detect_vllm_root(vllm_root)
+    status = check_patch(root)
+    if not status.get("active", False):
+        raise RuntimeError(
+            "vLLM LiLiCorr serving patch is NOT active at "
+            f"{root}: {status.get('errors') or status.get('reason')}. "
+            "Apply it first with: python3 patches/apply_vllm_lilicorr_patch.py --apply"
+        )
+    return status
+
 # ---------------------------------------------------------------------------
 # Pure Prometheus & Metric Helper Functions (Unit-Testable without Network)
 # ---------------------------------------------------------------------------
@@ -595,6 +686,12 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
     heartbeat_path = LOCAL_LOGS / f"benchmark_{args.arm}_heartbeat.json"
     is_ar = args.arm == "run_a_ar"
 
+    # Preflight verification before Run C: ensure vLLM LiLiCorr patch is active
+    patch_status: dict[str, Any] | None = None
+    if args.arm == "run_c_lilicorr" and not getattr(args, "skip_patch_check", False):
+        patch_status = verify_lilicorr_patch_active(getattr(args, "vllm_root", None))
+        LOGGER.info("Verified vLLM LiLiCorr patch is active at %s", patch_status["vllm_root"])
+
     # Load already-completed keys for crash resumability
     completed_keys: set[tuple[str, str, int, int, str]] = set()
     existing_records: list[dict[str, Any]] = []
@@ -623,10 +720,26 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
             models_info = await resp.json()
         model_id = models_info["data"][0]["id"]
         hw_meta = collect_hardware_and_git_metadata()
+        cudagraph_mode = getattr(args, "cudagraph_mode", DEFAULT_CUDAGRAPH_MODE)
+        draft_model = getattr(args, "draft_model", None)
+        expected_serve_cmd: list[str] | None = None
+        if args.arm != "run_c_lilicorr" or draft_model is not None:
+            expected_serve_cmd = build_vllm_serve_command(
+                arm=args.arm,
+                model_id=model_id,
+                cudagraph_mode=cudagraph_mode,
+                num_speculative_tokens=args.k,
+                draft_model=draft_model,
+                seed=args.seed,
+            )
         run_metadata = {
             "arm": args.arm,
             "model_id": model_id,
             "base_url": args.base_url,
+            "cudagraph_mode": cudagraph_mode,
+            "draft_model": str(draft_model) if draft_model else None,
+            "lilicorr_patch_active": bool(patch_status["active"]) if patch_status else None,
+            "expected_serve_cmd": expected_serve_cmd,
             "k": args.k,
             "concurrency": args.concurrency,
             "reasoning_effort": args.reasoning_effort,
@@ -820,6 +933,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--suites", type=str, default="all")
     parser.add_argument("--regime", choices=["greedy", "stochastic", "both"], default="both")
     parser.add_argument("--k", type=int, default=7)
+    parser.add_argument(
+        "--cudagraph-mode",
+        type=str,
+        default=DEFAULT_CUDAGRAPH_MODE,
+        choices=["FULL_AND_PIECEWISE", "PIECEWISE", "FULL", "NONE"],
+        help="vLLM CUDA graph mode (default: FULL_AND_PIECEWISE per Gate G0.2)",
+    )
+    parser.add_argument(
+        "--draft-model",
+        type=Path,
+        default=None,
+        help="Path to exported LiLiCorr draft checkpoint dir (for Run C)",
+    )
+    parser.add_argument(
+        "--vllm-root",
+        type=Path,
+        default=None,
+        help="Optional explicit vllm package root for Run C patch preflight check",
+    )
+    parser.add_argument(
+        "--skip-patch-check",
+        action="store_true",
+        help="Skip vLLM LiLiCorr patch preflight check (for remote/mock servers)",
+    )
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--reasoning-effort", type=str, default="high")
     parser.add_argument("--max-tokens", type=int, default=6144)

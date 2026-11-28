@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
-"""Stage 4: Online LiLiCorr / DFlash Drafter Training for thinkingmachines/Inkling-2-Mini.
+"""Stage 4: Option C vLLM NVFP4 Teacher + Real ModelOpt LiLiCorrModule Trainer.
 
-Implements the Stage 4 online training pipeline defined in `refined_experiment_plan.md`:
-- Loads Parquet+zstd trace shards (`prompt_token_ids`, `completion_token_ids`).
-- Masks loss strictly to assistant completion tokens (including `<|content_thinking|>`,
-  `<|content_text|>`, `<|end_message|>`), and enforces right-padding (`assert_right_padded`).
-- Loads frozen target `Inkling-2-Mini`, immediately deletes `vision_tower` / `visual`,
-  disables target gradient checkpointing and KV cache (`use_cache=False`), and attaches
-  `LoopedVisitTapRecorder` for visits `[5, 23, 41, 48]`.
-- Integrates NVIDIA ModelOpt's LiLiCorr/DFlash drafter (with a clean modular adapter and
-  faithful PyTorch reference implementation for dry runs / unit tests).
-- Applies double logit-VRAM control: slices hidden states to sampled assistant anchor+block
-  positions BEFORE `lm_head`, then computes `chunked_lm_head_softcap_kl` (`C=1024`) plus
-  strict FP32 soft-cap-before-mask (`apply_softcap_and_vocab_mask`) for CE, distractor, and
-  hinge losses.
-- Saves **draft-only** checkpoints (< 10 GB hard guard, `keep_latest=2`) via
-  `atomic_sync_dir_to_drive`, supports `--resume`, writes atomic heartbeats every 10 steps,
-  honors `SoftStopWatchdog(max_hours=20.0)`, validates Gate `G4.2` 20-step dry run, and
-  exports BF16 inference weights (`final_lilicorr_export/`) checking Gate `G4.3`.
+Why Option C?
+  HF `transformers 5.24.1` cannot natively load `quant_method: "modelopt"` NVFP4+MXFP8
+  checkpoints (skips quantization, eats 85.73 GiB VRAM, falls back to slow Python
+  `causal_conv1d`). Option C uses vLLM `0.34.1`'s native Blackwell NVFP4+MXFP8
+  `Inkling2LoopForConditionalGeneration` (~17.6 GiB weights) to produce exact
+  `[5, 23, 41, 48]` target hidden states (where visit 48 is post-final-RMSNorm `out`).
+
+Supported `--teacher-mode` options:
+  - `vllm_inline` (default): Instantiates `VllmInkling2Teacher(gpu_memory_utilization=0.35)`
+    in-process (`VLLM_ENABLE_V1_MULTIPROCESSING=0`) in `torch.no_grad()` alongside
+    `LiLiCorrModule`. Zero disk needed for hidden states; ~43 GiB peak VRAM on 96 GiB
+    RTX PRO 6000.
+  - `vllm_chunked`: Extracts rolling chunks (`--chunk-prompts 250`, peak disk <= 20 GiB
+    on `/tmp/lilicorr_work/hidden_chunks`), shuts down vLLM, trains on each chunk, and
+    deletes consumed chunks automatically (~15 GiB peak training VRAM).
+  - `offline_dir`: Reads pre-extracted `chunk_*.pt` + `teacher_shared_weights.safetensors`
+    from `--hidden-dir` (created by `src/extract_hidden_states.py`) without deleting them.
+
+Training objective (exact ModelOpt `HFLiLiCorrModel` `margin` variant + Inkling-2-Mini numerics):
+  - Real `modelopt.torch.speculative.plugins.modeling_lilicorr.LiLiCorrModule` (with a
+    schema-identical `StandaloneLiLiCorrModule` fallback for CPU/unit-test environments).
+  - Backbone DFlash loss (`origin_loss`): exponential position decay (`decay_factor=7.0`)
+    cross-entropy over predicted slots `1..7` (`dflash_block_size=8`, `mask_token_id=200007`).
+  - LiLiCorr candidate-lattice loss (`lilicorr_loss`, `candidate_topk=8`):
+      `total_loss = origin_loss + 0.125 * L_ce + 0.125 * L_margin(2.0) + 0.25 * L_pen`
+    with exact FP32 soft-cap-before-mask (`30.0 * tanh(x / 30.0)`, mask `>= 200058` to `-inf`).
+  - FP32 master weights + BF16 CUDA autocast, draft-only checkpoints `< 10 GB` on
+    `/mnt/exp/checkpoints/`, `SIGTERM` spot-preemption flush, deterministic `--resume`,
+    and BF16 export matching the locked Stage 4 -> Stage 5 contract.
 """
 
 from __future__ import annotations
@@ -32,8 +44,8 @@ import random
 import shutil
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -55,8 +67,13 @@ from src.colab_ops import (
     atomic_sync_dir_to_drive,
     compute_dir_size_bytes,
     configure_arch_caches,
-    load_hf_token,
     write_heartbeat,
+)
+from src.extract_hidden_states import (
+    SHARED_WEIGHTS_FILENAME,
+    SharedTargetWeights,
+    VllmInkling2Teacher,
+    extract_chunk_to_file,
 )
 from src.numerics import (
     HIDDEN_SIZE,
@@ -64,14 +81,24 @@ from src.numerics import (
     LOGIT_SOFT_CAP,
     UNPADDED_VOCAB_SIZE,
     VOCAB_SIZE,
-    LoopedVisitTapRecorder,
     apply_softcap_and_vocab_mask,
     assert_right_padded,
-    chunked_lm_head_softcap_kl,
 )
 
 LOGGER = logging.getLogger("train_lilicorr")
 MAX_CKPT_BYTES = 10 * 1024**3  # 10 GiB hard guard (prevents saving frozen target)
+
+# Locked Inkling-2-Mini LiLiCorr draft geometry (Stage 4 -> Stage 5 contract)
+DEFAULT_DRAFT_NUM_LAYERS = 5
+DEFAULT_DRAFT_NUM_HEADS = 18
+DEFAULT_DRAFT_NUM_KV_HEADS = 6
+DEFAULT_DRAFT_HEAD_DIM = 128
+DEFAULT_DRAFT_INTERMEDIATE_SIZE = 6144
+DEFAULT_DRAFT_ROPE_THETA = 1000000.0
+DEFAULT_DRAFT_MAX_POS = 131072
+DEFAULT_DRAFT_RMS_NORM_EPS = 1e-6
+DEFAULT_MASK_TOKEN_ID = 200007
+DEFAULT_BLOCK_SIZE = 8
 
 
 # ---------------------------------------------------------------------------
@@ -111,18 +138,7 @@ def sample_anchor_positions(
     block_size: int = 8,
     generator: torch.Generator | None = None,
 ) -> list[torch.Tensor]:
-    """Sample DFlash anchor positions strictly from unmasked assistant tokens.
-
-    Args:
-        assistant_mask: Boolean tensor of shape `[B, L]` where True = assistant token.
-        max_anchors: Maximum anchor+block token budget per sequence (`P=512` default).
-        block_size: Draft block size (`8` -> 1 anchor + 7 draft slots).
-        generator: Optional torch.Generator for deterministic sampling.
-
-    Returns:
-        List of length `B`, each a sorted 1D LongTensor of valid anchor indices in `[0, L - 1]`
-        guaranteed to satisfy `assistant_mask[b, idx].all()`.
-    """
+    """Sample DFlash anchor positions strictly from unmasked assistant tokens (legacy helper)."""
     if assistant_mask.ndim != 2:
         raise ValueError(f"Expected 2D assistant_mask [B, L], got shape {tuple(assistant_mask.shape)}")
 
@@ -132,11 +148,9 @@ def sample_anchor_positions(
 
     for b in range(batch_size):
         valid_positions = torch.nonzero(assistant_mask[b], as_tuple=False).squeeze(-1)
-        # Ensure at least one future token exists for block supervision where possible
         if seq_len > 1:
             valid_positions = valid_positions[valid_positions < seq_len - 1]
         if valid_positions.numel() == 0:
-            # Fallback to any unmasked position if only final token is unmasked
             valid_positions = torch.nonzero(assistant_mask[b], as_tuple=False).squeeze(-1)
         if valid_positions.numel() <= max_anchor_count:
             chosen = valid_positions
@@ -147,29 +161,82 @@ def sample_anchor_positions(
     return sampled
 
 
+def sample_dflash_anchors(
+    loss_mask: torch.Tensor,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    num_anchors: int = 64,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """ModelOpt-exact random anchor sampling returning `(anchor_positions [B, N], block_keep_mask [B, N])`.
+
+    Matches `HFDFlashModel._sample_anchor_positions` in `modelopt_hf_dflash.py`.
+    """
+    bsz, seq_len = loss_mask.shape
+    device = loss_mask.device
+    max_anchor = max(seq_len - block_size, 0)
+    valid = loss_mask[:, : max_anchor + 1] > 0.5
+    valid_counts = valid.sum(dim=1)
+    max_valid = int(valid_counts.max().item()) if bsz > 0 else 0
+    if max_valid <= 0:
+        return (
+            torch.zeros((bsz, 0), dtype=torch.long, device=device),
+            torch.zeros((bsz, 0), dtype=torch.bool, device=device),
+        )
+
+    max_n = max(min(num_anchors, max_valid, max_anchor + 1), 1)
+    cap = valid_counts.max().clamp(min=0, max=max_n)
+
+    indices = torch.arange(max_anchor + 1, device=device).unsqueeze(0).expand(bsz, -1)
+    fill = torch.tensor(seq_len + 1, device=device)
+    masked_indices = torch.where(valid, indices, fill)
+
+    random_vals = torch.rand((bsz, max_anchor + 1), device=device, generator=generator)
+    random_vals = torch.where(valid, random_vals, torch.tensor(2.0, device=device))
+
+    _, sorted_idx = random_vals.sort(dim=1)
+    gathered = torch.gather(masked_indices, 1, sorted_idx)
+
+    cols = torch.arange(max_n, device=device).unsqueeze(0)
+    anchors = torch.where(cols < cap, gathered[:, :max_n], fill).sort(dim=1).values
+    keep = cols < torch.minimum(valid_counts, cap).unsqueeze(1)
+    anchors = torch.where(keep, anchors, torch.zeros((), dtype=torch.long, device=device))
+    return anchors, keep
+
+
 def collate_right_padded_batch(
     samples: list[dict[str, Any]],
-    pad_token_id: int = 0,
+    pad_token_id: int = 199999,
     max_seq_len: int = 4096,
+    pad_to_multiple_of: int = DEFAULT_BLOCK_SIZE,
 ) -> dict[str, torch.Tensor]:
-    """Right-pad variable-length trace samples and verify right-padding invariant."""
+    """Right-pad variable-length trace samples (optionally carrying pre-extracted `target_hidden`)."""
     seqs: list[list[int]] = []
     masks: list[torch.Tensor] = []
+    has_hidden = "target_hidden" in samples[0]
+
     for s in samples:
-        prompt_ids = list(s["prompt_token_ids"])
-        comp_ids = list(s["completion_token_ids"])
-        full_ids = (prompt_ids + comp_ids)[:max_seq_len]
-        _, asst_mask = build_assistant_loss_mask(len(prompt_ids), len(comp_ids), max_seq_len=max_seq_len)
+        if "input_ids" in s and "assistant_mask" in s:
+            ids = s["input_ids"]
+            full_ids = ids.tolist()[:max_seq_len] if isinstance(ids, torch.Tensor) else list(ids)[:max_seq_len]
+            amask = s["assistant_mask"][: len(full_ids)].bool()
+        else:
+            prompt_ids = list(s["prompt_token_ids"])
+            comp_ids = list(s["completion_token_ids"])
+            full_ids = (prompt_ids + comp_ids)[:max_seq_len]
+            _, amask = build_assistant_loss_mask(len(prompt_ids), len(comp_ids), max_seq_len=max_seq_len)
         seqs.append(full_ids)
-        masks.append(asst_mask)
+        masks.append(amask)
 
     max_len = max(len(x) for x in seqs)
+    if pad_to_multiple_of > 1 and (max_len % pad_to_multiple_of) != 0:
+        max_len = ((max_len + pad_to_multiple_of - 1) // pad_to_multiple_of) * pad_to_multiple_of
     batch_size = len(seqs)
 
     input_ids = torch.full((batch_size, max_len), pad_token_id, dtype=torch.long)
     attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
     assistant_mask = torch.zeros((batch_size, max_len), dtype=torch.bool)
     labels = torch.full((batch_size, max_len), -100, dtype=torch.long)
+    seq_lens = torch.tensor([len(x) for x in seqs], dtype=torch.long)
 
     for i, (ids, amask) in enumerate(zip(seqs, masks)):
         length = len(ids)
@@ -180,33 +247,132 @@ def collate_right_padded_batch(
         labels[i, :length] = torch.where(amask, t_ids, torch.full_like(t_ids, -100))
 
     assert_right_padded(attention_mask)
-    return {
+    batch: dict[str, torch.Tensor] = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
         "assistant_mask": assistant_mask,
         "labels": labels,
+        "seq_lens": seq_lens,
+    }
+
+    if has_hidden:
+        hidden_dim = int(samples[0]["target_hidden"].shape[-1])
+        target_hidden = torch.zeros((batch_size, max_len, hidden_dim), dtype=torch.bfloat16)
+        for i, s in enumerate(samples):
+            h = s["target_hidden"][: len(seqs[i])]
+            target_hidden[i, : h.shape[0]] = h.to(torch.bfloat16)
+        batch["target_hidden"] = target_hidden
+
+    return batch
+
+
+def _resolve_arch_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve locked draft + LiLiCorr architecture settings from YAML config."""
+    target_cfg = cfg.get("target_model", {})
+    drafter_cfg = cfg.get("drafter", {})
+    arch_cfg = drafter_cfg.get("dflash_architecture_config", {})
+
+    hidden_size = int(target_cfg.get("hidden_size", HIDDEN_SIZE))
+    num_layers = int(drafter_cfg.get("num_draft_layers", DEFAULT_DRAFT_NUM_LAYERS))
+    num_heads = int(drafter_cfg.get("num_attention_heads", DEFAULT_DRAFT_NUM_HEADS))
+    num_kv_heads = int(drafter_cfg.get("num_key_value_heads", DEFAULT_DRAFT_NUM_KV_HEADS))
+    head_dim = int(drafter_cfg.get("head_dim", DEFAULT_DRAFT_HEAD_DIM))
+    intermediate_size = int(drafter_cfg.get("intermediate_size", DEFAULT_DRAFT_INTERMEDIATE_SIZE))
+    block_size = int(drafter_cfg.get("dflash_block_size", DEFAULT_BLOCK_SIZE))
+    mask_token_id = int(drafter_cfg.get("dflash_mask_token_id", DEFAULT_MASK_TOKEN_ID))
+    target_layer_ids = [int(v) for v in target_cfg.get("target_layer_ids", list(INKLING2_TAP_VISITS))]
+
+    return {
+        "hidden_size": hidden_size,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "intermediate_size": intermediate_size,
+        "hidden_act": "silu",
+        "rms_norm_eps": float(drafter_cfg.get("rms_norm_eps", DEFAULT_DRAFT_RMS_NORM_EPS)),
+        "rope_theta": float(drafter_cfg.get("rope_theta", DEFAULT_DRAFT_ROPE_THETA)),
+        "max_position_embeddings": int(drafter_cfg.get("max_position_embeddings", DEFAULT_DRAFT_MAX_POS)),
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "tie_word_embeddings": False,
+        "vocab_size": int(target_cfg.get("vocab_size", VOCAB_SIZE)),
+        "unpadded_vocab_size": int(target_cfg.get("unpadded_vocab_size", UNPADDED_VOCAB_SIZE)),
+        "final_logit_softcapping": float(target_cfg.get("final_logit_softcapping", LOGIT_SOFT_CAP)),
+        "base_model_name_or_path": str(target_cfg.get("model_name_or_path", "thinkingmachines/Inkling-2-Mini")),
+        "target_layer_ids": target_layer_ids,
+        "block_size": block_size,
+        "num_speculative_tokens": int(drafter_cfg.get("num_speculative_tokens", block_size - 1)),
+        "mask_token_id": mask_token_id,
+        "projector_type": str(arch_cfg.get("projector_type", drafter_cfg.get("projector_type", "lilicorr"))),
+        "lilicorr_candidate_topk": int(arch_cfg.get("lilicorr_candidate_topk", 8)),
+        "lilicorr_hidden_size": int(arch_cfg.get("lilicorr_hidden_size", 1024)),
+        "lilicorr_factor_dim": int(arch_cfg.get("lilicorr_factor_dim", 1024)),
+        "lilicorr_num_layers": int(arch_cfg.get("lilicorr_num_layers", 2)),
+        "lilicorr_num_heads": int(arch_cfg.get("lilicorr_num_heads", 8)),
+        "lilicorr_mlp_ratio": float(arch_cfg.get("lilicorr_mlp_ratio", 2.0)),
+        "lilicorr_logit_scale": float(arch_cfg.get("lilicorr_logit_scale", 8.0)),
+        "lilicorr_vector_eps": float(arch_cfg.get("lilicorr_vector_eps", 1e-4)),
     }
 
 
 def build_export_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Build the Gate G4.2/G4.3 compliant HuggingFace/vLLM export config.json."""
-    target_cfg = cfg.get("target_model", {})
-    drafter_cfg = cfg.get("drafter", {})
+    """Build the locked Stage 4 -> Stage 5 export `config.json` (matching vLLM LiLiCorr speculator)."""
+    s = _resolve_arch_settings(cfg)
+    dflash_config = {
+        "projector_type": s["projector_type"],
+        "target_layer_ids": list(s["target_layer_ids"]),
+        "mask_token_id": s["mask_token_id"],
+        "block_size": s["block_size"],
+        "sample_from_anchor": False,
+        "lilicorr_candidate_topk": s["lilicorr_candidate_topk"],
+        "lilicorr_hidden_size": s["lilicorr_hidden_size"],
+        "lilicorr_factor_dim": s["lilicorr_factor_dim"],
+        "lilicorr_num_layers": s["lilicorr_num_layers"],
+        "lilicorr_num_heads": s["lilicorr_num_heads"],
+        "lilicorr_mlp_ratio": s["lilicorr_mlp_ratio"],
+        "lilicorr_logit_scale": s["lilicorr_logit_scale"],
+        "lilicorr_vector_eps": s["lilicorr_vector_eps"],
+    }
     return {
-        "architectures": ["DFlashDraftModel"],
+        "architectures": ["Inkling2LiLiCorrModel"],
         "model_type": "dflash",
-        "projector_type": str(drafter_cfg.get("projector_type", "lilicorr")),
-        "hidden_size": int(target_cfg.get("hidden_size", HIDDEN_SIZE)),
-        "vocab_size": int(target_cfg.get("vocab_size", VOCAB_SIZE)),
-        "unpadded_vocab_size": int(target_cfg.get("unpadded_vocab_size", UNPADDED_VOCAB_SIZE)),
-        "final_logit_softcapping": float(target_cfg.get("final_logit_softcapping", LOGIT_SOFT_CAP)),
-        "target_layer_ids": list(target_cfg.get("target_layer_ids", list(INKLING2_TAP_VISITS))),
-        "dflash_block_size": int(drafter_cfg.get("dflash_block_size", 8)),
-        "num_speculative_tokens": int(drafter_cfg.get("num_speculative_tokens", 7)),
-        "num_draft_layers": int(drafter_cfg.get("num_draft_layers", 5)),
-        "correlator_num_layers": int(drafter_cfg.get("correlator_num_layers", 2)),
-        "correlator_top_k": int(drafter_cfg.get("correlator_top_k", 64)),
-        "base_model_name_or_path": str(target_cfg.get("model_name_or_path", "thinkingmachines/Inkling-2-Mini")),
+        "projector_type": s["projector_type"],
+        "hidden_size": s["hidden_size"],
+        "num_hidden_layers": s["num_hidden_layers"],
+        "num_draft_layers": s["num_hidden_layers"],
+        "num_attention_heads": s["num_attention_heads"],
+        "num_key_value_heads": s["num_key_value_heads"],
+        "head_dim": s["head_dim"],
+        "intermediate_size": s["intermediate_size"],
+        "hidden_act": s["hidden_act"],
+        "rms_norm_eps": s["rms_norm_eps"],
+        "rope_theta": s["rope_theta"],
+        "max_position_embeddings": s["max_position_embeddings"],
+        "attention_bias": s["attention_bias"],
+        "attention_dropout": s["attention_dropout"],
+        "tie_word_embeddings": s["tie_word_embeddings"],
+        "vocab_size": s["vocab_size"],
+        "unpadded_vocab_size": s["unpadded_vocab_size"],
+        "final_logit_softcapping": s["final_logit_softcapping"],
+        "target_layer_ids": list(s["target_layer_ids"]),
+        "eagle_aux_hidden_state_layer_ids": list(s["target_layer_ids"]),
+        "block_size": s["block_size"],
+        "dflash_block_size": s["block_size"],
+        "num_speculative_tokens": s["num_speculative_tokens"],
+        "mask_token_id": s["mask_token_id"],
+        "dflash_mask_token_id": s["mask_token_id"],
+        "sample_from_anchor": False,
+        "lilicorr_candidate_topk": s["lilicorr_candidate_topk"],
+        "lilicorr_hidden_size": s["lilicorr_hidden_size"],
+        "lilicorr_factor_dim": s["lilicorr_factor_dim"],
+        "lilicorr_num_layers": s["lilicorr_num_layers"],
+        "lilicorr_num_heads": s["lilicorr_num_heads"],
+        "lilicorr_mlp_ratio": s["lilicorr_mlp_ratio"],
+        "lilicorr_logit_scale": s["lilicorr_logit_scale"],
+        "lilicorr_vector_eps": s["lilicorr_vector_eps"],
+        "dflash_config": dflash_config,
+        "base_model_name_or_path": s["base_model_name_or_path"],
         "torch_dtype": "bfloat16",
     }
 
@@ -227,7 +393,8 @@ def validate_export_dir(export_dir: Path) -> dict[str, Any]:
         "unpadded_vocab_size": UNPADDED_VOCAB_SIZE,
         "final_logit_softcapping": LOGIT_SOFT_CAP,
         "target_layer_ids": list(INKLING2_TAP_VISITS),
-        "dflash_block_size": 8,
+        "dflash_block_size": DEFAULT_BLOCK_SIZE,
+        "dflash_mask_token_id": DEFAULT_MASK_TOKEN_ID,
     }
     for key, expected in required_values.items():
         actual = exp_cfg.get(key)
@@ -250,8 +417,13 @@ def validate_export_dir(export_dir: Path) -> dict[str, Any]:
         for name, tensor in tensors.items():
             if not torch.isfinite(tensor).all():
                 raise AssertionError(f"Non-finite weights detected in {sf.name}:{name}")
-            if "vision_tower" in name or "language_model.layers" in name:
-                raise AssertionError(f"Frozen target weight leaked into draft export: {name}")
+            if (
+                "vision_tower" in name
+                or "language_model.layers" in name
+                or name in ("embed_tokens.weight", "lm_head.weight")
+                or "rotary_emb" in name
+            ):
+                raise AssertionError(f"Unexpected/target tensor leaked into draft export: {name}")
             total_params += tensor.numel()
 
     return {
@@ -263,8 +435,47 @@ def validate_export_dir(export_dir: Path) -> dict[str, Any]:
     }
 
 
+def _resolve_language_model_parts(model: Any) -> tuple[Any, Any, Any, Any]:
+    """Legacy HF submodule resolver retained for unit-test compatibility."""
+    candidates: list[Any] = []
+    outer_model = getattr(model, "model", None)
+    if outer_model is not None:
+        if getattr(outer_model, "language_model", None) is not None:
+            candidates.append(outer_model.language_model)
+        candidates.append(outer_model)
+    if getattr(model, "language_model", None) is not None:
+        lm_direct = model.language_model
+        if getattr(lm_direct, "model", None) is not None:
+            candidates.append(lm_direct.model)
+        candidates.append(lm_direct)
+    candidates.append(model)
+
+    lm = layers = norm = None
+    for cand in candidates:
+        c_layers = getattr(cand, "layers", None)
+        c_norm = getattr(cand, "norm", None)
+        if c_layers is not None and c_norm is not None:
+            lm, layers, norm = cand, c_layers, c_norm
+            break
+
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None and outer_model is not None:
+        lm_head = getattr(outer_model, "lm_head", None)
+    if lm_head is None and lm is not None:
+        lm_head = getattr(lm, "lm_head", None)
+    if lm_head is None and hasattr(model, "get_output_embeddings"):
+        lm_head = model.get_output_embeddings()
+
+    if lm is None or layers is None or norm is None or lm_head is None:
+        raise RuntimeError(
+            f"Could not resolve Inkling-2-Mini submodules: layers={layers is not None}, "
+            f"norm={norm is not None}, lm_head={lm_head is not None}"
+        )
+    return lm, layers, norm, lm_head
+
+
 # ---------------------------------------------------------------------------
-# Trace Parquet Dataset
+# Trace Parquet Dataset & Length-Bucketed Sampler
 # ---------------------------------------------------------------------------
 
 
@@ -292,7 +503,6 @@ class ParquetTraceDataset(Dataset):
                     break
                 if not p_ids or not c_ids:
                     continue
-                # Hard guard against padded vocab IDs leaking from traces
                 if max(c_ids) >= UNPADDED_VOCAB_SIZE:
                     LOGGER.warning("Skipping trace with padded token ID >= %d", UNPADDED_VOCAB_SIZE)
                     continue
@@ -309,21 +519,30 @@ class ParquetTraceDataset(Dataset):
         return self.records[idx]
 
     def sample_lengths(self, max_seq_len: int = 4096) -> list[int]:
-        """Return effective truncated token lengths for length-bucketed batching."""
         return [
             min(len(r["prompt_token_ids"]) + len(r["completion_token_ids"]), max_seq_len)
             for r in self.records
         ]
 
 
-class LengthBucketBatchSampler:
-    """Mega-batch length-bucketed batch sampler to minimize right-padding waste.
+class ChunkListDataset(Dataset):
+    """In-memory dataset backed by a pre-extracted Option C hidden-state chunk (`chunk_XXXX.pt`)."""
 
-    Groups indices into mega-batches of ``mega_batch_mult * batch_size``, sorts each
-    mega-batch by sequence length so similar-length traces share a micro-batch (cutting
-    wasted teacher pad-token FLOPs by ~25-35% with zero change to the loss objective),
-    and shuffles the resulting micro-batch order deterministically per epoch.
-    """
+    def __init__(self, samples: list[dict[str, Any]]) -> None:
+        self.samples = samples
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        return self.samples[idx]
+
+    def sample_lengths(self, max_seq_len: int = 4096) -> list[int]:
+        return [min(int(s["input_ids"].shape[0]), max_seq_len) for s in self.samples]
+
+
+class LengthBucketBatchSampler:
+    """Mega-batch length-bucketed batch sampler to minimize right-padding waste."""
 
     def __init__(
         self,
@@ -368,377 +587,743 @@ def unwrap_module(module: nn.Module) -> nn.Module:
 
 
 # ---------------------------------------------------------------------------
-# Modular LiLiCorr / DFlash Drafter Adapter
+# Real ModelOpt LiLiCorrModule Builder (+ Schema-Identical Standalone Fallback)
 # ---------------------------------------------------------------------------
 
 
-class ReferenceLiLiCorrDrafter(nn.Module):
-    """Modular PyTorch DFlash + 2-layer LiLiCorr lattice correlator drafter.
-
-    Architecture matches `arXiv:2608.20530` and `refined_experiment_plan.md`:
-    - Projects concatenated 4-tap target hidden states `[4 * H]` -> `[H]`.
-    - Slot-conditioned parallel DFlash draft transformer blocks (`dflash_block_size = 8`).
-    - 2-layer LiLiCorr lattice correlator operating over `[block_size - 1, H]` draft states
-      to refine joint cross-position token correlations before sharing the frozen `lm_head`.
-    """
-
-    def __init__(
-        self,
-        hidden_size: int = HIDDEN_SIZE,
-        num_taps: int = 4,
-        dflash_block_size: int = 8,
-        num_draft_layers: int = 5,
-        correlator_num_layers: int = 2,
-        num_heads: int = 16,
-    ) -> None:
+class _StandaloneRMSNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
-        self.hidden_size = hidden_size
-        self.num_taps = num_taps
-        self.dflash_block_size = dflash_block_size
-        self.num_spec_tokens = dflash_block_size - 1
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = float(eps)
 
-        self.tap_projector = nn.Sequential(
-            nn.Linear(hidden_size * num_taps, hidden_size, bias=False),
-            nn.RMSNorm(hidden_size),
-        )
-        self.slot_embeddings = nn.Embedding(dflash_block_size, hidden_size)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
+        x_f32 = x.float()
+        var = x_f32.pow(2).mean(-1, keepdim=True)
+        return (self.weight * (x_f32 * torch.rsqrt(var + self.variance_epsilon)).to(dtype))
 
-        # Parallel DFlash draft blocks
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=hidden_size,
-            nhead=num_heads,
-            dim_feedforward=hidden_size * 2,
-            dropout=0.0,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.dflash_blocks = nn.TransformerEncoder(encoder_layer, num_layers=num_draft_layers)
 
-        # 2-layer LiLiCorr lattice correlator refining cross-position dependencies
-        corr_layer = nn.TransformerEncoderLayer(
-            d_model=hidden_size,
-            nhead=num_heads,
-            dim_feedforward=hidden_size * 2,
-            dropout=0.0,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.lilicorr_correlator = nn.TransformerEncoder(corr_layer, num_layers=correlator_num_layers)
-        self.correlator_gate = nn.Parameter(torch.full((1, 1, hidden_size), 0.1))
-        self.output_norm = nn.RMSNorm(hidden_size)
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    # x: [B, H, S, D], cos/sin: [B, 1, S, D]
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    rot = torch.cat((-x2, x1), dim=-1)
+    return (x * cos) + (rot * sin)
+
+
+class _StandaloneDFlashAttention(nn.Module):
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.hidden_size = int(config.hidden_size)
+        self.num_heads = int(config.num_attention_heads)
+        self.num_kv_heads = int(config.num_key_value_heads)
+        self.head_dim = int(config.head_dim)
+        self.num_kv_groups = self.num_heads // self.num_kv_heads
+        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
+        self.q_norm = _StandaloneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = _StandaloneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
     def forward(
         self,
-        tap_states: list[torch.Tensor],
-        anchor_token_embeds: torch.Tensor,
-        use_correlator: bool = True,
+        hidden_states: torch.Tensor,
+        target_hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, q_len, _ = hidden_states.shape
+        ctx_len = target_hidden.shape[1]
+
+        q = self.q_norm(self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim)).transpose(1, 2)
+        k_ctx = self.k_proj(target_hidden).view(bsz, ctx_len, self.num_kv_heads, self.head_dim)
+        k_noise = self.k_proj(hidden_states).view(bsz, q_len, self.num_kv_heads, self.head_dim)
+        k = self.k_norm(torch.cat([k_ctx, k_noise], dim=1)).transpose(1, 2)
+
+        v_ctx = self.v_proj(target_hidden).view(bsz, ctx_len, self.num_kv_heads, self.head_dim)
+        v_noise = self.v_proj(hidden_states).view(bsz, q_len, self.num_kv_heads, self.head_dim)
+        v = torch.cat([v_ctx, v_noise], dim=1).transpose(1, 2)
+
+        q = _apply_rope(q, cos[:, :, ctx_len:, :], sin[:, :, ctx_len:, :])
+        k = _apply_rope(k, cos, sin)
+
+        if self.num_kv_groups > 1:
+            k = k.repeat_interleave(self.num_kv_groups, dim=1)
+            v = v.repeat_interleave(self.num_kv_groups, dim=1)
+
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask, is_causal=False)
+        out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.num_heads * self.head_dim)
+        return self.o_proj(out)
+
+
+class _StandaloneDFlashMLP(nn.Module):
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _StandaloneDFlashLayer(nn.Module):
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.input_layernorm = _StandaloneRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = _StandaloneDFlashAttention(config)
+        self.post_attention_layernorm = _StandaloneRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mlp = _StandaloneDFlashMLP(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        target_hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn(
+            self.input_layernorm(hidden_states), target_hidden, cos, sin, attention_mask=attention_mask
+        )
+        hidden_states = residual + hidden_states
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+
+
+class _StandaloneLiLiCorrLayer(nn.Module):
+    def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float, rms_norm_eps: float) -> None:
+        super().__init__()
+        self.attn_norm = _StandaloneRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.attn = nn.MultiheadAttention(hidden_size, num_heads, batch_first=True, dropout=0.0)
+        self.mlp_norm = _StandaloneRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.mlp = nn.Sequential(
+            nn.Linear(hidden_size, int(hidden_size * mlp_ratio)),
+            nn.SiLU(),
+            nn.Linear(int(hidden_size * mlp_ratio), hidden_size),
+        )
+
+    def forward(self, hidden_states: torch.Tensor, attention_bias: torch.Tensor) -> torch.Tensor:
+        attn_in = self.attn_norm(hidden_states)
+        attn_out, _ = self.attn(attn_in, attn_in, attn_in, attn_mask=attention_bias, need_weights=False)
+        hidden_states = hidden_states + attn_out
+        return hidden_states + self.mlp(self.mlp_norm(hidden_states))
+
+
+class _StandaloneLiLiCorrHead(nn.Module):
+    """Exact replica of `modelopt.torch.speculative.plugins.modeling_lilicorr.LiLiCorrHead`."""
+
+    def __init__(
+        self,
+        *,
+        model_hidden_size: int,
+        hidden_size: int,
+        num_layers: int,
+        num_heads: int,
+        mlp_ratio: float,
+        block_size: int,
+        candidate_topk: int,
+        factor_dim: int,
+        rms_norm_eps: float,
+        vector_eps: float,
+        logit_scale: float,
+    ) -> None:
+        super().__init__()
+        self.block_size = int(block_size)
+        self.num_candidate_slots = self.block_size - 1
+        self.candidate_topk = int(candidate_topk)
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.mlp_ratio = float(mlp_ratio)
+        self.factor_dim = int(factor_dim)
+        self.vector_eps = float(vector_eps)
+        self.logit_scale = float(logit_scale)
+
+        self.token_proj = (
+            nn.Identity() if model_hidden_size == hidden_size else nn.Linear(model_hidden_size, hidden_size)
+        )
+        self.pass_hidden_proj = nn.Linear(model_hidden_size, hidden_size)
+        self.feature_mlp = nn.Sequential(
+            nn.LayerNorm(5),
+            nn.Linear(5, hidden_size),
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size),
+        )
+        self.slot_embedding = nn.Parameter(torch.zeros(1, 1, self.num_candidate_slots, 1, hidden_size))
+        self.rank_embedding = nn.Parameter(torch.zeros(1, 1, 1, self.candidate_topk, hidden_size))
+        self.relative_slot_bias = nn.Parameter(torch.zeros(num_heads, 2 * self.block_size - 1))
+        self.same_slot_bias = nn.Parameter(torch.zeros(num_heads))
+        self.context_proj = nn.Linear(model_hidden_size, hidden_size)
+        self.layers = nn.ModuleList(
+            [_StandaloneLiLiCorrLayer(hidden_size, num_heads, mlp_ratio, rms_norm_eps) for _ in range(num_layers)]
+        )
+        self.output_norm = _StandaloneRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.anchor_norm = _StandaloneRMSNorm(hidden_size, eps=rms_norm_eps)
+        self.factor_input_proj = nn.Linear(hidden_size * 3, hidden_size)
+        self.out_head = nn.Linear(hidden_size, factor_dim)
+        self.in_head = nn.Linear(hidden_size, factor_dim)
+        self.anchor_out_head = nn.Linear(hidden_size, factor_dim)
+        self.reset_factor_heads()
+
+    def reset_factor_heads(self) -> None:
+        for head in (self.out_head, self.in_head, self.anchor_out_head):
+            nn.init.normal_(head.weight, std=0.02)
+            nn.init.zeros_(head.bias)
+
+    def compose_log_factors(
+        self, *, start_scores: torch.Tensor, pair_scores: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Produce DFlash hidden states and LiLiCorr-refined hidden states.
+        return self.logit_scale * start_scores.float(), self.logit_scale * pair_scores.float()
 
-        Args:
-            tap_states: 4 tensors of shape `[N_anchors, H]` corresponding to visits `[5, 23, 41, 48]`.
-            anchor_token_embeds: Tensor `[N_anchors, H]` from frozen `embed_tokens`.
-            use_correlator: If False, returns DFlash-only states (used in Gate G5.1 ablation).
+    def _attention_bias(
+        self, batch_blocks: int, *, device: torch.device, dtype: torch.dtype, topk: int
+    ) -> torch.Tensor:
+        slot_ids = torch.arange(self.num_candidate_slots, device=device, dtype=torch.long).repeat_interleave(topk)
+        rel = (slot_ids.view(-1, 1) - slot_ids.view(1, -1)).clamp(min=-(self.block_size - 1), max=self.block_size - 1)
+        bias = self.relative_slot_bias[:, rel + self.block_size - 1]
+        same_slot = slot_ids.view(-1, 1) == slot_ids.view(1, -1)
+        bias = bias + same_slot.unsqueeze(0).to(dtype=bias.dtype) * self.same_slot_bias.view(-1, 1, 1)
+        bias = bias.to(device=device, dtype=dtype)
+        return (
+            bias.unsqueeze(0)
+            .expand(batch_blocks, -1, -1, -1)
+            .reshape(batch_blocks * self.num_heads, bias.shape[-2], bias.shape[-1])
+        )
 
-        Returns:
-            Tuple `(dflash_hidden, lilicorr_hidden)` each of shape `[N_anchors, k, H]`
-            where `k = dflash_block_size - 1`.
-        """
-        fused = self.tap_projector(torch.cat(tap_states, dim=-1)) + anchor_token_embeds  # [N, H]
-        n_anchors = fused.shape[0]
-        slot_ids = torch.arange(self.dflash_block_size, device=fused.device)
-        slots = self.slot_embeddings(slot_ids).unsqueeze(0).expand(n_anchors, -1, -1)  # [N, B_blk, H]
-        block_in = fused.unsqueeze(1) + slots  # [N, B_blk, H]
+    def forward(
+        self,
+        *,
+        candidate_token_ids: torch.Tensor,
+        candidate_log_probs: torch.Tensor,
+        pass_hidden: torch.Tensor,
+        embed_tokens: Any,
+        anchor_hidden: torch.Tensor,
+        anchor_valid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, n_blocks, n_slots, topk = candidate_token_ids.shape
+        token_states = self.token_proj(embed_tokens(candidate_token_ids).detach())
+        pass_states = self.pass_hidden_proj(pass_hidden).unsqueeze(-2)
 
-        dflash_out = self.dflash_blocks(block_in)[:, 1:, :]  # [N, k, H] (skip anchor slot 0)
-        dflash_hidden = self.output_norm(dflash_out)
-        if not use_correlator:
-            return dflash_hidden, dflash_hidden
+        log_probs = candidate_log_probs.float()
+        probs = log_probs.exp()
+        logprob_gap = log_probs - log_probs.max(dim=-1, keepdim=True).values
+        if topk == 1:
+            rank_frac = torch.zeros_like(log_probs)
+        else:
+            rank_frac = (
+                torch.arange(topk, device=log_probs.device, dtype=log_probs.dtype).view(1, 1, 1, topk)
+                / float(topk - 1)
+            ).expand_as(log_probs)
+        is_top1 = torch.zeros_like(log_probs)
+        is_top1[..., 0] = 1.0
+        features = torch.stack([log_probs, probs, logprob_gap, rank_frac, is_top1], dim=-1)
 
-        corr_delta = self.lilicorr_correlator(dflash_hidden)
-        lilicorr_hidden = self.output_norm(dflash_hidden + self.correlator_gate * corr_delta)
-        return dflash_hidden, lilicorr_hidden
+        hidden_states = token_states + pass_states
+        hidden_states = hidden_states + self.feature_mlp(features.to(dtype=token_states.dtype))
+        hidden_states = hidden_states + self.slot_embedding.to(device=token_states.device, dtype=token_states.dtype)
+        hidden_states = hidden_states + self.rank_embedding[:, :, :, :topk, :].to(
+            device=token_states.device, dtype=token_states.dtype
+        )
+        hidden_states = hidden_states.reshape(bsz * n_blocks, n_slots * topk, token_states.shape[-1])
+
+        anchor_state = self.context_proj(anchor_hidden.reshape(bsz * n_blocks, anchor_hidden.shape[-1]))
+        if anchor_valid is not None:
+            valid = anchor_valid.reshape(bsz * n_blocks).to(device=anchor_state.device, dtype=anchor_state.dtype)
+            anchor_state = anchor_state * valid.unsqueeze(-1)
+
+        attention_bias = self._attention_bias(
+            bsz * n_blocks, device=hidden_states.device, dtype=hidden_states.dtype, topk=topk
+        )
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, attention_bias=attention_bias)
+        hidden_states = self.output_norm(hidden_states).reshape(bsz, n_blocks, n_slots, topk, -1)
+        anchor_state = self.anchor_norm(anchor_state).reshape(bsz, n_blocks, -1)
+
+        anchor_for_cand = anchor_state[:, :, None, None, :].expand_as(hidden_states)
+        factor_hidden = F.silu(
+            self.factor_input_proj(
+                torch.cat([hidden_states, anchor_for_cand, hidden_states * anchor_for_cand], dim=-1)
+            )
+        )
+        out_vec = F.normalize(self.out_head(factor_hidden), dim=-1, eps=self.vector_eps)
+        in_vec = F.normalize(self.in_head(factor_hidden), dim=-1, eps=self.vector_eps)
+        anchor_out = F.normalize(self.anchor_out_head(anchor_state), dim=-1, eps=self.vector_eps)
+
+        start_scores = (anchor_out[:, :, None, :] * in_vec[:, :, 0, :, :]).sum(dim=-1)
+        pair_scores = (out_vec[:, :, :-1, :, None, :] * in_vec[:, :, 1:, None, :, :]).sum(dim=-1)
+        return start_scores, pair_scores
+
+
+class StandaloneLiLiCorrModule(nn.Module):
+    """Schema-identical pure-PyTorch fallback matching `modelopt.torch.speculative.plugins.modeling_lilicorr.LiLiCorrModule`."""
+
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.config = config
+        self.block_size = int(config.block_size)
+        self.target_layer_ids = list(config.target_layer_ids)
+        self.projector_type = getattr(config, "projector_type", "lilicorr")
+        self.head_dim = int(config.head_dim)
+        self.rope_theta = float(getattr(config, "rope_theta", DEFAULT_DRAFT_ROPE_THETA))
+
+        self.fc = nn.Linear(len(self.target_layer_ids) * config.hidden_size, config.hidden_size, bias=False)
+        self.hidden_norm = _StandaloneRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.layers = nn.ModuleList([_StandaloneDFlashLayer(config) for _ in range(config.num_hidden_layers)])
+        self.norm = _StandaloneRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        head_hidden = int(getattr(config, "lilicorr_hidden_size", 0) or config.hidden_size)
+        self.lilicorr = _StandaloneLiLiCorrHead(
+            model_hidden_size=config.hidden_size,
+            hidden_size=head_hidden,
+            num_layers=int(config.lilicorr_num_layers),
+            num_heads=int(config.lilicorr_num_heads),
+            mlp_ratio=float(config.lilicorr_mlp_ratio),
+            block_size=self.block_size,
+            candidate_topk=int(config.lilicorr_candidate_topk),
+            factor_dim=int(config.lilicorr_factor_dim),
+            rms_norm_eps=float(config.rms_norm_eps),
+            vector_eps=float(config.lilicorr_vector_eps),
+            logit_scale=float(config.lilicorr_logit_scale),
+        )
+        inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
+        self.register_buffer("rotary_emb_inv_freq", inv_freq, persistent=False)
+
+    def _maybe_init_rotary_emb(self, device: torch.device | None = None) -> None:
+        if device is not None:
+            self.rotary_emb_inv_freq = self.rotary_emb_inv_freq.to(device=device, dtype=torch.float32)
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        return self.hidden_norm(self.fc(target_hidden))
+
+    def build_anchor_rows(
+        self, *, target_hidden: torch.Tensor, anchor_positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len, capture_dim = target_hidden.shape
+        indices = anchor_positions.to(target_hidden.device) - 1
+        valid = (indices >= 0) & (indices < seq_len)
+        safe_indices = indices.clamp(min=0, max=max(seq_len - 1, 0)).long()
+        rows = torch.gather(target_hidden, 1, safe_indices.unsqueeze(-1).expand(-1, -1, capture_dim))
+        anchor_hidden = self.project_target_hidden(rows)
+        anchor_hidden = torch.where(valid.unsqueeze(-1), anchor_hidden, torch.zeros_like(anchor_hidden))
+        return anchor_hidden.unsqueeze(2), valid.unsqueeze(-1)
+
+    def score_lattice(
+        self,
+        *,
+        candidate_token_ids: torch.Tensor,
+        candidate_log_probs: torch.Tensor,
+        pass_hidden: torch.Tensor,
+        embed_tokens: Any,
+        target_hidden: torch.Tensor,
+        anchor_positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        anchor_hidden, anchor_valid = self.build_anchor_rows(
+            target_hidden=target_hidden, anchor_positions=anchor_positions
+        )
+        return self.lilicorr(
+            candidate_token_ids=candidate_token_ids,
+            candidate_log_probs=candidate_log_probs,
+            pass_hidden=pass_hidden,
+            embed_tokens=embed_tokens,
+            anchor_hidden=anchor_hidden,
+            anchor_valid=anchor_valid,
+        )
+
+    def forward(
+        self,
+        *,
+        noise_embedding: torch.Tensor,
+        target_hidden: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        projected_ctx = self.project_target_hidden(target_hidden)
+        freqs = torch.einsum("bs,d->bsd", position_ids.float(), self.rotary_emb_inv_freq.to(position_ids.device))
+        emb = torch.cat([freqs, freqs], dim=-1).unsqueeze(1)  # [B, 1, S, D]
+        cos = emb.cos().to(dtype=noise_embedding.dtype)
+        sin = emb.sin().to(dtype=noise_embedding.dtype)
+
+        hidden_states = noise_embedding
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, projected_ctx, cos, sin, attention_mask=attention_mask)
+        return self.norm(hidden_states)
+
+
+def build_dflash_qwen3_config(cfg: dict[str, Any]) -> Any:
+    """Build the Qwen3Config carrying all DFlash + LiLiCorr architecture fields."""
+    s = _resolve_arch_settings(cfg)
+    config_kwargs = {
+        "hidden_size": s["hidden_size"],
+        "num_hidden_layers": s["num_hidden_layers"],
+        "num_attention_heads": s["num_attention_heads"],
+        "num_key_value_heads": s["num_key_value_heads"],
+        "head_dim": s["head_dim"],
+        "intermediate_size": s["intermediate_size"],
+        "hidden_act": s["hidden_act"],
+        "rms_norm_eps": s["rms_norm_eps"],
+        "rope_theta": s["rope_theta"],
+        "max_position_embeddings": s["max_position_embeddings"],
+        "attention_bias": s["attention_bias"],
+        "attention_dropout": s["attention_dropout"],
+        "vocab_size": s["vocab_size"],
+        "tie_word_embeddings": s["tie_word_embeddings"],
+    }
+    try:
+        from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+        dflash_cfg = Qwen3Config(**config_kwargs)
+        rope_params = getattr(dflash_cfg, "rope_parameters", None)
+        if isinstance(rope_params, dict):
+            rope_params["rope_theta"] = s["rope_theta"]
+    except Exception:
+        dflash_cfg = SimpleNamespace(**config_kwargs)
+
+    dflash_cfg.block_size = s["block_size"]
+    dflash_cfg.target_layer_ids = list(s["target_layer_ids"])
+    dflash_cfg.mask_token_id = s["mask_token_id"]
+    dflash_cfg.projector_type = s["projector_type"]
+    dflash_cfg.attention_sink_bias = False
+    dflash_cfg.lilicorr_candidate_topk = s["lilicorr_candidate_topk"]
+    dflash_cfg.lilicorr_hidden_size = s["lilicorr_hidden_size"]
+    dflash_cfg.lilicorr_factor_dim = s["lilicorr_factor_dim"]
+    dflash_cfg.lilicorr_num_layers = s["lilicorr_num_layers"]
+    dflash_cfg.lilicorr_num_heads = s["lilicorr_num_heads"]
+    dflash_cfg.lilicorr_mlp_ratio = s["lilicorr_mlp_ratio"]
+    dflash_cfg.lilicorr_logit_scale = s["lilicorr_logit_scale"]
+    dflash_cfg.lilicorr_vector_eps = s["lilicorr_vector_eps"]
+    return dflash_cfg
 
 
 def build_drafter_module(cfg: dict[str, Any]) -> nn.Module:
-    """Instantiate ModelOpt's LiLiCorr drafter if available, else ReferenceLiLiCorrDrafter.
-
-    STAGE-0-VERIFY: Once `NVIDIA/Model-Optimizer` is audited in Stage 0, wire the exact
-    `modelopt.torch.speculative` `DFlashConfig` / `lilicorr` factory here if its API
-    exposes standalone module construction.
-    """
-    drafter_cfg = cfg.get("drafter", {})
-    target_cfg = cfg.get("target_model", {})
-    hidden_size = int(target_cfg.get("hidden_size", HIDDEN_SIZE))
-    block_size = int(drafter_cfg.get("dflash_block_size", 8))
-    num_draft_layers = int(drafter_cfg.get("num_draft_layers", 5))
-    correlator_layers = int(drafter_cfg.get("correlator_num_layers", 2))
-
+    """Instantiate real NVIDIA ModelOpt `LiLiCorrModule`, with schema-identical fallback."""
+    dflash_cfg = build_dflash_qwen3_config(cfg)
     try:
-        # STAGE-0-VERIFY: check exact ModelOpt import path in cloned NVIDIA/Model-Optimizer
-        import modelopt.torch.speculative as mts  # type: ignore
+        from modelopt.torch.speculative.plugins.modeling_lilicorr import LiLiCorrModule
 
-        LOGGER.info("Detected NVIDIA ModelOpt speculative module: %s", getattr(mts, "__file__", "installed"))
-    except ImportError:
-        LOGGER.info("ModelOpt not installed in current env; using ReferenceLiLiCorrDrafter.")
-
-    return ReferenceLiLiCorrDrafter(
-        hidden_size=hidden_size,
-        num_taps=len(target_cfg.get("tap_visits", INKLING2_TAP_VISITS)),
-        dflash_block_size=block_size,
-        num_draft_layers=num_draft_layers,
-        correlator_num_layers=correlator_layers,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Frozen Target Loading & Anchor-Sliced Loss Computation
-# ---------------------------------------------------------------------------
-
-
-def _from_pretrained_bf16(loader_cls: Any, model_id: str, **kwargs: Any) -> Any:
-    """Call `from_pretrained(..., dtype=torch.bfloat16)` with fallback for older transformers."""
-    try:
-        return loader_cls.from_pretrained(model_id, dtype=torch.bfloat16, **kwargs)
-    except TypeError:
-        return loader_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16, **kwargs)
-
-
-def _drop_vision_tower(model: nn.Module) -> list[str]:
-    """Delete vision encoder modules from `model` and `model.model` to reclaim VRAM."""
-    dropped: list[str] = []
-    vision_attrs = ("vision_tower", "visual", "vision_model", "multi_modal_projector")
-    for prefix, container in (("", model), ("model.", getattr(model, "model", None))):
-        if container is None:
-            continue
-        for vis_attr in vision_attrs:
-            if hasattr(container, vis_attr):
-                LOGGER.info("Deleting vision encoder attribute '%s%s' to save VRAM", prefix, vis_attr)
-                delattr(container, vis_attr)
-                dropped.append(f"{prefix}{vis_attr}")
-    return dropped
-
-
-def _resolve_language_model_parts(model: Any) -> tuple[Any, Any, Any, Any]:
-    """Locate (language_model, decoder_layers, final_norm, lm_head) on HF Inkling-2-Mini.
-
-    Live transformers 5.24.1 `Inkling2LoopForConditionalGeneration` nests the text
-    backbone under `model.model.language_model.{layers, norm}` with `model.lm_head`
-    (already unpadded to 200,058 out_features). Keeps fallbacks for flat/mock models.
-    """
-    candidates: list[Any] = []
-    outer_model = getattr(model, "model", None)
-    if outer_model is not None:
-        if getattr(outer_model, "language_model", None) is not None:
-            candidates.append(outer_model.language_model)
-        candidates.append(outer_model)
-    if getattr(model, "language_model", None) is not None:
-        lm_direct = model.language_model
-        if getattr(lm_direct, "model", None) is not None:
-            candidates.append(lm_direct.model)
-        candidates.append(lm_direct)
-    candidates.append(model)
-
-    lm = None
-    layers = None
-    norm = None
-    for cand in candidates:
-        c_layers = getattr(cand, "layers", None)
-        c_norm = getattr(cand, "norm", None)
-        if c_layers is not None and c_norm is not None:
-            lm = cand
-            layers = c_layers
-            norm = c_norm
-            break
-
-    lm_head = getattr(model, "lm_head", None)
-    if lm_head is None and outer_model is not None:
-        lm_head = getattr(outer_model, "lm_head", None)
-    if lm_head is None and lm is not None:
-        lm_head = getattr(lm, "lm_head", None)
-    if lm_head is None and hasattr(model, "get_output_embeddings"):
-        lm_head = model.get_output_embeddings()
-
-    if lm is None or layers is None or norm is None or lm_head is None:
-        raise RuntimeError(
-            f"Could not resolve Inkling-2-Mini submodules: layers={layers is not None}, "
-            f"norm={norm is not None}, lm_head={lm_head is not None}"
+        module = LiLiCorrModule(dflash_cfg)
+        LOGGER.info(
+            "Instantiated real NVIDIA ModelOpt LiLiCorrModule (layers=%d, hidden=%d, topk=%d, factor_dim=%d).",
+            dflash_cfg.num_hidden_layers,
+            dflash_cfg.hidden_size,
+            dflash_cfg.lilicorr_candidate_topk,
+            dflash_cfg.lilicorr_factor_dim,
         )
-    return lm, layers, norm, lm_head
+        return module
+    except ImportError as exc:
+        LOGGER.warning(
+            "ModelOpt LiLiCorrModule unavailable (%s); using schema-identical StandaloneLiLiCorrModule.",
+            exc,
+        )
+        return StandaloneLiLiCorrModule(dflash_cfg)
 
 
-def load_frozen_inkling2_target(
-    cfg: dict[str, Any],
+# ---------------------------------------------------------------------------
+# Exact ModelOpt DFlash + LiLiCorr Training Objective (with FP32 Soft-Cap)
+# ---------------------------------------------------------------------------
+
+
+def _build_draft_attention_mask(
+    seq_len: int,
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    block_size: int,
+    dtype: torch.dtype,
     device: torch.device,
-) -> tuple[nn.Module, nn.Module, nn.Module, LoopedVisitTapRecorder]:
-    """Load frozen Inkling-2-Mini target, delete vision tower, and attach visit taps."""
-    from transformers import AutoModelForCausalLM
+) -> torch.Tensor:
+    """Dense additive SDPA mask `[B, 1, N*bs, L + N*bs]` matching `HFDFlashModel._draft_mask_mod`."""
+    bsz, n_blocks = anchor_positions.shape
+    q_len = n_blocks * block_size
+    kv_len = seq_len + q_len
 
-    target_cfg = cfg.get("target_model", {})
-    model_id = str(target_cfg.get("model_name_or_path", "thinkingmachines/Inkling-2-Mini"))
-    token = load_hf_token()
+    q_idx = torch.arange(q_len, device=device).view(1, 1, -1, 1)
+    kv_idx = torch.arange(kv_len, device=device).view(1, 1, 1, -1)
+    q_block = q_idx // block_size  # [1, 1, Q, 1]
+    anchors = anchor_positions[:, None, :, None]  # [B, 1, N, 1]
+    keep = block_keep_mask[:, None, :, None]  # [B, 1, N, 1]
 
-    model = None
-    try:
-        from transformers import AutoModelForMultimodalLM
+    q_anchor = anchors.gather(2, q_block.expand(bsz, 1, q_len, 1))
+    q_keep = keep.gather(2, q_block.expand(bsz, 1, q_len, 1))
 
-        model = _from_pretrained_bf16(
-            AutoModelForMultimodalLM,
-            model_id,
-            trust_remote_code=True,
-            token=token,
-        )
-    except Exception:
-        model = _from_pretrained_bf16(
-            AutoModelForCausalLM,
-            model_id,
-            trust_remote_code=True,
-            token=token,
-        )
+    is_ctx = kv_idx < seq_len
+    ctx_ok = is_ctx & (kv_idx < q_anchor)
+    draft_ok = (~is_ctx) & (q_block == (kv_idx - seq_len) // block_size)
+    visible = (ctx_ok | draft_ok) & q_keep
 
-    # Immediately delete vision encoder to reclaim VRAM (Section 5.3)
-    _drop_vision_tower(model)
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    if hasattr(model, "activation_checkpointing_disable"):
-        model.activation_checkpointing_disable()
-    elif hasattr(model, "gradient_checkpointing_disable"):
-        model.gradient_checkpointing_disable()
-    if hasattr(model, "config"):
-        model.config.use_cache = False
-        if hasattr(model.config, "text_config"):
-            model.config.text_config.use_cache = False
-
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-    model.to(device)
-
-    inner_lm, decoder_layers, final_norm, lm_head = _resolve_language_model_parts(model)
-    embed_tokens = getattr(inner_lm, "embed_tokens", None) or model.get_input_embeddings()
-
-    tap_visits = tuple(int(v) for v in target_cfg.get("tap_visits", INKLING2_TAP_VISITS))
-    recorder = LoopedVisitTapRecorder(
-        language_model=inner_lm,
-        decoder_layers=decoder_layers,
-        final_norm=final_norm,
-        tap_visits=tap_visits,
-    )
-    recorder.attach()
-    return model, embed_tokens, lm_head, recorder
+    attn_mask = torch.zeros((bsz, 1, q_len, kv_len), device=device, dtype=dtype)
+    attn_mask.masked_fill_(~visible, torch.finfo(dtype).min)
+    return attn_mask
 
 
-def compute_lilicorr_step_loss(
-    dflash_hidden: torch.Tensor,
-    lilicorr_hidden: torch.Tensor,
-    teacher_target_hidden: torch.Tensor,
-    target_token_ids: torch.Tensor,
-    valid_slot_mask: torch.Tensor,
-    lm_head: nn.Module,
-    chunk_size: int = 1024,
-    kl_weight: float = 1.0,
-    ce_weight: float = 0.25,
-    distractor_weight: float = 0.25,
-    hinge_loss: bool = True,
-    hinge_margin: float = 1.0,
-) -> dict[str, torch.Tensor]:
-    """Compute anchor-sliced, token-chunked DFlash KL + LiLiCorr CE/distractor/hinge loss.
+def compute_modelopt_lilicorr_loss(
+    *,
+    drafter: nn.Module,
+    shared_weights: SharedTargetWeights,
+    input_ids: torch.Tensor,
+    assistant_mask: torch.Tensor,
+    target_hidden: torch.Tensor,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    mask_token_id: int = DEFAULT_MASK_TOKEN_ID,
+    num_anchors: int = 64,
+    decay_factor: float = 7.0,
+    w_ce: float = 0.125,
+    w_margin: float = 0.125,
+    w_pen: float = 0.25,
+    margin: float = 2.0,
+    soft_cap: float = LOGIT_SOFT_CAP,
+    unpadded_vocab_size: int = UNPADDED_VOCAB_SIZE,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Exact ModelOpt `HFLiLiCorrModel` training step with Inkling-2-Mini FP32 soft-cap-before-mask.
 
-    All logits pass through strict FP32 soft-cap-before-mask (`apply_softcap_and_vocab_mask`).
+    Uses `base_hidden = target_hidden[..., -HIDDEN_SIZE:]` (visit 48 post-final-RMSNorm)
+    to compute candidate-only teacher logits for the distractor penalty `L_pen` without
+    materializing a full `[N, 201024]` teacher logit tensor.
     """
-    n_anchors, k_slots, hidden_dim = lilicorr_hidden.shape
-    flat_dflash = dflash_hidden.reshape(-1, hidden_dim)
-    flat_lili = lilicorr_hidden.reshape(-1, hidden_dim)
-    flat_teacher = teacher_target_hidden.reshape(-1, hidden_dim)
-    flat_targets = target_token_ids.reshape(-1)
-    flat_mask = valid_slot_mask.reshape(-1)
+    bsz, seq_len = input_ids.shape
+    device = input_ids.device
+    raw_drafter = unwrap_module(drafter)
+    head = raw_drafter.lilicorr
+    topk = head.candidate_topk
+    num_slots = block_size - 1
 
-    # 1. Chunked forward KL(p_teacher || p_student) on LiLiCorr + DFlash states
-    kl_lili = chunked_lm_head_softcap_kl(
-        student_hidden=flat_lili,
-        teacher_hidden=flat_teacher,
-        lm_head=lm_head,
-        chunk_size=chunk_size,
-        token_mask=flat_mask,
-        soft_cap=LOGIT_SOFT_CAP,
-        unpadded_vocab_size=UNPADDED_VOCAB_SIZE,
+    loss_mask = assistant_mask.float()
+    anchor_positions, block_keep_mask = sample_dflash_anchors(
+        loss_mask, block_size=block_size, num_anchors=num_anchors, generator=generator
     )
-    kl_dflash = chunked_lm_head_softcap_kl(
-        student_hidden=flat_dflash,
-        teacher_hidden=flat_teacher,
-        lm_head=lm_head,
-        chunk_size=chunk_size,
-        token_mask=flat_mask,
-        soft_cap=LOGIT_SOFT_CAP,
-        unpadded_vocab_size=UNPADDED_VOCAB_SIZE,
-    )
-    loss_kl = 0.5 * (kl_lili + kl_dflash)
-
-    # 2. Chunked CE + distractor + hinge loss over valid slots (never materializing full [N, V])
-    valid_indices = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
-    if valid_indices.numel() == 0:
-        zero = loss_kl.new_zeros(())
-        return {"total": kl_weight * loss_kl, "kl": loss_kl, "ce": zero, "distractor": zero, "hinge": zero}
-
-    ce_sum = loss_kl.new_zeros(())
-    distractor_sum = loss_kl.new_zeros(())
-    hinge_sum = loss_kl.new_zeros(())
-    total_valid = float(valid_indices.numel())
-
-    for start in range(0, valid_indices.numel(), chunk_size):
-        idx_chunk = valid_indices[start : start + chunk_size]
-        h_chunk = flat_lili.index_select(0, idx_chunk)
-        t_chunk = flat_targets.index_select(0, idx_chunk)
-
-        logits_fp32 = apply_softcap_and_vocab_mask(
-            lm_head(h_chunk),
-            soft_cap=LOGIT_SOFT_CAP,
-            unpadded_vocab_size=UNPADDED_VOCAB_SIZE,
+    n_blocks = anchor_positions.shape[1]
+    if n_blocks == 0 or not block_keep_mask.any():
+        zero = sum(
+            (p.reshape(-1)[0] * 0.0 for p in drafter.parameters() if p.requires_grad),
+            torch.zeros((), device=device, dtype=torch.float32),
         )
-        valid_vocab = min(logits_fp32.shape[-1], UNPADDED_VOCAB_SIZE)
-        valid_logits = logits_fp32[..., :valid_vocab]
-        log_probs = F.log_softmax(valid_logits, dim=-1)
+        return zero, {"total_loss": 0.0, "origin_loss": 0.0, "lilicorr_loss": 0.0}
 
-        # Standard cross-entropy on ground-truth next token
-        ce_sum = ce_sum + F.nll_loss(log_probs, t_chunk, reduction="sum")
-
-        # Hard-negative distractor & margin hinge loss (penalizes highest-scoring wrong token)
-        true_scores = valid_logits.gather(-1, t_chunk.unsqueeze(-1)).squeeze(-1)
-        masked_for_neg = valid_logits.clone()
-        masked_for_neg.scatter_(-1, t_chunk.unsqueeze(-1), float("-inf"))
-        hard_neg_scores, _ = masked_for_neg.max(dim=-1)
-
-        # Distractor log-odds penalty
-        distractor_sum = distractor_sum + F.softplus(hard_neg_scores - true_scores).sum()
-        if hinge_loss:
-            hinge_sum = hinge_sum + F.relu(hinge_margin - (true_scores - hard_neg_scores)).sum()
-
-    loss_ce = ce_sum / total_valid
-    loss_distractor = distractor_sum / total_valid
-    loss_hinge = (hinge_sum / total_valid) if hinge_loss else loss_kl.new_zeros(())
-
-    total_loss = (
-        kl_weight * loss_kl
-        + ce_weight * loss_ce
-        + distractor_weight * loss_distractor
-        + (0.1 * loss_hinge if hinge_loss else 0.0)
+    # 1. Build noise embeddings (anchor at slot 0, mask_token_id at slots 1..bs-1)
+    noise_ids = torch.full((bsz, n_blocks * block_size), mask_token_id, dtype=torch.long, device=device)
+    block_starts = torch.arange(n_blocks, device=device) * block_size
+    valid_anchors = anchor_positions.clamp(0, seq_len - 1)
+    anchor_tokens = torch.gather(input_ids, 1, valid_anchors)
+    batch_idx = torch.arange(bsz, device=device).unsqueeze(1).expand(bsz, n_blocks)
+    noise_ids[batch_idx, block_starts.unsqueeze(0).expand(bsz, -1)] = torch.where(
+        block_keep_mask,
+        anchor_tokens,
+        torch.tensor(mask_token_id, dtype=torch.long, device=device),
     )
-    return {
-        "total": total_loss,
-        "kl": loss_kl,
-        "ce": loss_ce,
-        "distractor": loss_distractor,
-        "hinge": loss_hinge,
-    }
+    with torch.no_grad():
+        noise_embedding = shared_weights.embed_input_ids(noise_ids)
+
+    # 2. Position IDs & dense additive attention mask
+    ctx_pos = torch.arange(seq_len, device=device).unsqueeze(0).expand(bsz, -1)
+    offsets = torch.arange(block_size, device=device).view(1, 1, -1)
+    draft_pos = (anchor_positions.unsqueeze(-1) + offsets).view(bsz, -1)
+    full_pos = torch.cat([ctx_pos, draft_pos], dim=1)
+
+    mask_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    attn_mask = _build_draft_attention_mask(
+        seq_len, anchor_positions, block_keep_mask, block_size, mask_dtype, device
+    )
+
+    # 3. Draft backbone forward (BF16 autocast on CUDA; FP32 master weights)
+    use_amp = device.type == "cuda"
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+        draft_hidden = drafter(
+            noise_embedding=noise_embedding,
+            target_hidden=target_hidden,
+            position_ids=full_pos,
+            attention_mask=attn_mask,
+        )
+
+    # 4. Block targets & exponential position weights (ModelOpt dflash_losses.py)
+    unclamped = anchor_positions.unsqueeze(-1) + offsets  # [B, N, bs]
+    inside = unclamped < seq_len
+    target_positions = unclamped.clamp(min=0, max=seq_len - 1)
+    target_ids = torch.gather(input_ids.unsqueeze(1).expand(-1, n_blocks, -1), 2, target_positions)
+    pos_mask = (
+        block_keep_mask.unsqueeze(-1).expand(-1, -1, block_size).float()
+        * inside.float()
+        * (offsets >= 1).float()
+        * torch.gather(loss_mask.unsqueeze(1).expand(-1, n_blocks, -1), 2, target_positions)
+    )
+
+    # 5. Shared lm_head + mandatory FP32 soft-cap-before-mask (valid vocab [:200058])
+    raw_logits = shared_weights.project_logits(draft_hidden)
+    soft_logits = apply_softcap_and_vocab_mask(
+        raw_logits, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size
+    )
+    valid_vocab = min(soft_logits.shape[-1], unpadded_vocab_size)
+    logits = soft_logits[..., :valid_vocab].view(bsz, n_blocks, block_size, valid_vocab)
+
+    # Backbone DFlash loss: weighted CE with static exponential position decay
+    if decay_factor > 0.0:
+        pos_weights = pos_mask * torch.exp(-(offsets - 1).clamp(min=0).float() / decay_factor)
+    else:
+        pos_weights = pos_mask
+    weight_sum = pos_weights.sum() + 1e-6
+
+    ce_per_tok = F.cross_entropy(
+        logits.reshape(-1, valid_vocab),
+        target_ids.clamp(max=valid_vocab - 1).reshape(-1),
+        reduction="none",
+    )
+    origin_loss = (ce_per_tok * pos_weights.reshape(-1)).sum() / weight_sum
+
+    # 6. LiLiCorr candidate-lattice reranker loss (exact `HFLiLiCorrModel._compute_lilicorr_loss`)
+    batch_blocks = bsz * n_blocks
+    logits_slots = logits[:, :, 1:, :].reshape(batch_blocks, num_slots, valid_vocab)
+    ground_truth = target_ids[:, :, 1:].clamp(max=valid_vocab - 1)
+    gt_flat = ground_truth.reshape(batch_blocks, num_slots)
+    slot_mask = pos_mask[:, :, 1:] > 0.5
+    valid_block = slot_mask.all(dim=-1).reshape(batch_blocks, 1)
+
+    with torch.no_grad():
+        _, candidate_ids = torch.topk(logits_slots.detach(), k=topk, dim=-1)
+        gt_hits = candidate_ids == gt_flat.unsqueeze(-1)
+        gt_in_slot = gt_hits.any(dim=-1)
+        gt_indices = gt_hits.long().argmax(dim=-1)
+
+    # Re-attach autograd to backbone logits via soft-value channel
+    candidate_logits = torch.gather(logits_slots, 2, candidate_ids).float()
+    log_denom = torch.logsumexp(logits_slots.float(), dim=-1, keepdim=True)
+    candidate_log_probs = candidate_logits - log_denom
+
+    draft_slots = draft_hidden.view(bsz, n_blocks, block_size, -1)[:, :, 1:, :]
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+        start_scores, pair_scores = raw_drafter.score_lattice(
+            candidate_token_ids=candidate_ids.view(bsz, n_blocks, num_slots, topk),
+            candidate_log_probs=candidate_log_probs.view(bsz, n_blocks, num_slots, topk),
+            pass_hidden=draft_slots,
+            embed_tokens=shared_weights.embed_input_ids,
+            target_hidden=target_hidden,
+            anchor_positions=anchor_positions,
+        )
+    log_start, log_pair = head.compose_log_factors(start_scores=start_scores, pair_scores=pair_scores)
+    log_start = log_start.reshape(batch_blocks, topk)
+    log_pair = log_pair.reshape(batch_blocks, max(num_slots - 1, 0), topk, topk)
+
+    forced_prefix = gt_in_slot.long().cumprod(dim=-1).bool()
+    neg_inf = torch.finfo(log_start.dtype).min
+    node_potentials: list[torch.Tensor] = []
+    ce_slots: list[torch.Tensor] = []
+    gap_slots: list[torch.Tensor] = []
+    node = log_start
+
+    for slot in range(num_slots):
+        if slot > 0:
+            previous = gt_indices[:, slot - 1]
+            node = torch.gather(
+                log_pair[:, slot - 1, :, :],
+                1,
+                previous.view(-1, 1, 1).expand(-1, 1, topk),
+            ).squeeze(1)
+        gt_col = gt_indices[:, slot : slot + 1]
+        node_potentials.append(node)
+        ce_slots.append(-torch.gather(F.log_softmax(node, dim=-1), 1, gt_col).squeeze(-1))
+        z_gt = torch.gather(node, 1, gt_col).squeeze(-1)
+        if topk == 1:
+            gap_slots.append(torch.zeros_like(z_gt))
+        else:
+            z_runner_up = node.scatter(1, gt_col, neg_inf).max(dim=-1).values
+            gap_slots.append(z_gt - z_runner_up)
+
+    cross_entropy = torch.stack(ce_slots, dim=-1)
+    gap = torch.stack(gap_slots, dim=-1)
+    supervised = forced_prefix.to(dtype=cross_entropy.dtype) * valid_block.to(dtype=cross_entropy.dtype)
+    denominator = supervised.sum().clamp_min(1.0)
+
+    ce_loss = (cross_entropy * supervised).sum() / denominator
+    lilicorr_loss = w_ce * ce_loss
+
+    margin_loss = ce_loss.new_zeros(())
+    if w_margin > 0.0 and topk > 1:
+        hinge = torch.relu(margin - gap)
+        margin_loss = (hinge * supervised).sum() / denominator
+        lilicorr_loss = lilicorr_loss + w_margin * margin_loss
+
+    penalty_loss = ce_loss.new_zeros(())
+    if w_pen > 0.0:
+        potentials = torch.stack(node_potentials, dim=1)  # [batch_blocks, num_slots, topk]
+        head_probs = F.log_softmax(potentials.float(), dim=-1).exp()
+        # Visit 48 (last 2304 channels of target_hidden) is post-final-RMSNorm base_hidden!
+        # Next-token logits for token at `label_pos` live at `label_pos - 1`.
+        with torch.no_grad():
+            hidden_dim = shared_weights.hidden_size
+            base_hidden = target_hidden[..., -hidden_dim:]  # [B, L, H]
+            pred_pos = (target_positions[:, :, 1:] - 1).clamp(min=0, max=seq_len - 1)  # [B, N, slots]
+            gather_idx = pred_pos.reshape(bsz, -1, 1).expand(-1, -1, hidden_dim)
+            pred_h = torch.gather(base_hidden, 1, gather_idx).view(batch_blocks, num_slots, hidden_dim)
+            cand_target_raw = shared_weights.project_candidate_logits(pred_h, candidate_ids)
+            cand_target_logits = soft_cap * torch.tanh(cand_target_raw / soft_cap)
+            gt_target_logit = cand_target_logits.gather(2, gt_indices.unsqueeze(-1))
+            rejection_weight = (gt_target_logit - cand_target_logits).clamp_min(0.0)
+        per_slot_pen = (head_probs * rejection_weight).sum(dim=-1)
+        penalty_loss = (per_slot_pen * supervised).sum() / denominator
+        lilicorr_loss = lilicorr_loss + w_pen * penalty_loss
+
+    total_loss = origin_loss + lilicorr_loss
+
+    # 7. Detached lattice diagnostics (exact ModelOpt `_lattice_metrics` greedy walk)
+    with torch.no_grad():
+        current = log_start.argmax(dim=-1)
+        selected = [current]
+        for slot in range(1, num_slots):
+            trans = torch.gather(
+                log_pair[:, slot - 1, :, :], 1, current.view(-1, 1, 1).expand(-1, 1, topk)
+            ).squeeze(1)
+            current = trans.argmax(dim=-1)
+            selected.append(current)
+        selected_indices = torch.stack(selected, dim=-1)
+        selected_ids = torch.gather(candidate_ids, 2, selected_indices.unsqueeze(-1)).squeeze(-1)
+
+        def _prefix_len(matches: torch.Tensor) -> torch.Tensor:
+            return matches.long().cumprod(dim=-1).sum(dim=-1).float()
+
+        block_w = valid_block.reshape(bsz, n_blocks).float()
+        block_cnt = block_w.sum().clamp_min(1.0)
+        sel_pref = (_prefix_len(selected_ids.view(bsz, n_blocks, num_slots) == ground_truth) * block_w).sum() / block_cnt
+        top1_pref = (_prefix_len(candidate_ids[:, :, 0].view(bsz, n_blocks, num_slots) == ground_truth) * block_w).sum() / block_cnt
+        ora_pref = (_prefix_len(gt_in_slot.view(bsz, n_blocks, num_slots)) * block_w).sum() / block_cnt
+        spread = (
+            (log_start.float().std(dim=-1).mean() + log_pair.float().std(dim=(-2, -1)).mean()) / 2.0
+            if topk > 1 and log_pair.numel() > 0
+            else torch.zeros((), device=device)
+        )
+        metrics = {
+            "total_loss": float(total_loss.detach().item()),
+            "origin_loss": float(origin_loss.detach().item()),
+            "lilicorr_loss": float(lilicorr_loss.detach().item()),
+            "lilicorr_ce": float(ce_loss.detach().item()),
+            "lilicorr_margin": float(margin_loss.detach().item()),
+            "lilicorr_penalty": float(penalty_loss.detach().item()),
+            "lilicorr_selected_prefix": float(sel_pref.item()),
+            "lilicorr_top1_prefix": float(top1_pref.item()),
+            "lilicorr_selected_minus_top1": float((sel_pref - top1_pref).item()),
+            "lilicorr_oracle_prefix": float(ora_pref.item()),
+            "lilicorr_logfactor_spread": float(spread.item()),
+        }
+
+    return total_loss, metrics
 
 
 # ---------------------------------------------------------------------------
 # Draft-Only Checkpointing, Resume & BF16 Export
 # ---------------------------------------------------------------------------
+
+
+def _clean_draft_state_dict(drafter: nn.Module, dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
+    """Return unwrapped draft-only state_dict excluding rotary_emb buffers and target weights."""
+    raw = unwrap_module(drafter)
+    out: dict[str, torch.Tensor] = {}
+    for k, v in raw.state_dict().items():
+        if "rotary_emb" in k or k in ("embed_tokens.weight", "lm_head.weight"):
+            continue
+        t = v.detach().cpu()
+        if dtype is not None and t.is_floating_point():
+            t = t.to(dtype)
+        out[k] = t.contiguous()
+    return out
 
 
 def save_draft_only_checkpoint(
@@ -759,9 +1344,7 @@ def save_draft_only_checkpoint(
     local_ckpt_dir = local_ckpt_root / ckpt_name
     local_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save draft-only weights in safetensors (explicitly unwrapped & detached from frozen target)
-    raw_drafter = unwrap_module(drafter)
-    draft_state = {k: v.detach().cpu().contiguous() for k, v in raw_drafter.state_dict().items()}
+    draft_state = _clean_draft_state_dict(drafter, dtype=None)
     save_file(draft_state, str(local_ckpt_dir / "drafter.safetensors"))
 
     torch.save(
@@ -793,7 +1376,6 @@ def save_draft_only_checkpoint(
         keep_latest=keep_latest,
     )
 
-    # Rotate local NVMe checkpoints as well
     existing_local = sorted(
         [d for d in local_ckpt_root.iterdir() if d.is_dir() and d.name.startswith("step-")],
         key=lambda p: p.name,
@@ -834,8 +1416,7 @@ def export_bf16_drafter(
         shutil.rmtree(local_export_dir)
     local_export_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_drafter = unwrap_module(drafter)
-    bf16_state = {k: v.detach().to(torch.bfloat16).cpu().contiguous() for k, v in raw_drafter.state_dict().items()}
+    bf16_state = _clean_draft_state_dict(drafter, dtype=torch.bfloat16)
     save_file(bf16_state, str(local_export_dir / "model.safetensors"))
 
     exp_cfg = build_export_config(cfg)
@@ -850,25 +1431,45 @@ def export_bf16_drafter(
         max_bytes=MAX_CKPT_BYTES,
     )
     audit["drive_export_dir"] = str(drive_dest)
-    LOGGER.info("Exported & verified BF16 LiLiCorr drafter -> %s", drive_dest)
+    LOGGER.info("Exported & verified BF16 LiLiCorr drafter -> %s (%.2f MB)", drive_dest, audit["size_bytes"] / 1e6)
     return audit
 
 
 # ---------------------------------------------------------------------------
-# Main Training Loop
+# Main Option C Training Loop
 # ---------------------------------------------------------------------------
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Stage 4: Train Coding LiLiCorr Drafter for Inkling-2-Mini")
+    parser = argparse.ArgumentParser(description="Stage 4: Option C vLLM NVFP4 Teacher + ModelOpt LiLiCorr Trainer")
     parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT)
     parser.add_argument("--config", type=Path, default=_REPO_ROOT / "configs" / "lilicorr_inkling2_mini.yaml")
     parser.add_argument("--traces-dir", type=Path, default=None)
+    parser.add_argument(
+        "--teacher-mode",
+        choices=["vllm_inline", "vllm_chunked", "offline_dir"],
+        default="vllm_inline",
+        help="Option C teacher backend: vllm_inline (0 GB disk), vllm_chunked (rolling <=20 GB), offline_dir.",
+    )
+    parser.add_argument(
+        "--hidden-dir",
+        type=Path,
+        default=LOCAL_WORK / "hidden_chunks",
+        help="Directory for vllm_chunked rolling shards or pre-extracted offline_dir chunks.",
+    )
+    parser.add_argument("--chunk-prompts", type=int, default=250, help="Prompts per rolling chunk in vllm_chunked mode.")
+    parser.add_argument("--max-disk-gb", type=float, default=25.0, help="Hard disk cap for rolling chunks.")
+    parser.add_argument(
+        "--teacher-gpu-mem-util",
+        type=float,
+        default=0.35,
+        help="vLLM gpu_memory_utilization for vllm_inline mode (0.35 ~ 33 GiB on 96 GiB RTX PRO 6000).",
+    )
     parser.add_argument("--max-prompts", type=int, default=25000)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--micro-batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=32)
-    parser.add_argument("--chunk-size", type=int, default=1024)
+    parser.add_argument("--num-anchors", type=int, default=64, help="DFlash anchor blocks per sequence (64*8=512 tok).")
     parser.add_argument("--ckpt-every", type=int, default=50)
     parser.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
     parser.add_argument("--no-compile-drafter", action="store_true", help="Disable torch.compile on drafter")
@@ -876,6 +1477,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--export-only", action="store_true")
     return parser.parse_args(argv)
+
+
+def _iter_inline_batches(
+    dataset: ParquetTraceDataset,
+    batch_size: int,
+    max_seq_len: int,
+    epoch: int,
+    seed: int,
+    use_length_bucket: bool,
+):
+    if use_length_bucket:
+        sampler = LengthBucketBatchSampler(
+            lengths=dataset.sample_lengths(max_seq_len=max_seq_len),
+            batch_size=batch_size,
+            mega_batch_mult=16,
+            seed=seed,
+        )
+        sampler.set_epoch(epoch)
+        loader = DataLoader(
+            dataset,
+            batch_sampler=sampler,
+            num_workers=0,
+            collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+        )
+    else:
+        loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=0,
+            collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+        )
+    yield from loader
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -891,12 +1525,16 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
+
     drive_ckpt_root = args.drive_root / "checkpoints"
     local_ckpt_root = LOCAL_WORK / "checkpoints"
     local_ckpt_root.mkdir(parents=True, exist_ok=True)
     heartbeat_path = LOCAL_LOGS / "stage4_train_heartbeat.json"
 
-    drafter = build_drafter_module(cfg).to(device=device, dtype=torch.bfloat16)
+    # FP32 master weights on drafter (compute stays BF16 under CUDA autocast)
+    drafter = build_drafter_module(cfg).to(device=device, dtype=torch.float32)
+    if hasattr(drafter, "_maybe_init_rotary_emb"):
+        drafter._maybe_init_rotary_emb(device=device)
 
     if args.export_only:
         latest = find_latest_checkpoint(drive_ckpt_root, local_ckpt_root)
@@ -904,41 +1542,35 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"No checkpoint found in {drive_ckpt_root} or {local_ckpt_root} for --export-only")
         from safetensors.torch import load_file
 
-        drafter.load_state_dict(load_file(str(latest / "drafter.safetensors"), device=str(device)))
+        unwrap_module(drafter).load_state_dict(
+            load_file(str(latest / "drafter.safetensors"), device=str(device)), strict=False
+        )
         audit = export_bf16_drafter(drafter, cfg, LOCAL_WORK, drive_ckpt_root)
         print(json.dumps(audit, indent=2))
         return 0
 
     traces_dir = args.traces_dir or (args.drive_root / "traces")
-    dataset = ParquetTraceDataset(traces_dir=traces_dir, max_prompts=args.max_prompts)
     max_seq_len = int(cfg.get("data", {}).get("max_seq_len", 4096))
-    num_workers = int(cfg.get("data", {}).get("num_workers", 2))
-    batch_sampler: LengthBucketBatchSampler | None = None
-    if args.no_length_bucket:
-        loader = DataLoader(
-            dataset,
-            batch_size=args.micro_batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=lambda batch: collate_right_padded_batch(batch, max_seq_len=max_seq_len),
-        )
-    else:
-        batch_sampler = LengthBucketBatchSampler(
-            lengths=dataset.sample_lengths(max_seq_len=max_seq_len),
-            batch_size=args.micro_batch_size,
-            mega_batch_mult=16,
-            seed=seed,
-        )
-        loader = DataLoader(
-            dataset,
-            batch_sampler=batch_sampler,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=lambda batch: collate_right_padded_batch(batch, max_seq_len=max_seq_len),
-        )
+    target_model_id = str(cfg.get("target_model", {}).get("model_name_or_path", "thinkingmachines/Inkling-2-Mini"))
 
-    total_opt_steps = max(1, math.ceil(len(loader) / args.grad_accum) * args.epochs)
+    # Load trace dataset (for vllm_inline / vllm_chunked) or locate offline chunks
+    trace_dataset: ParquetTraceDataset | None = None
+    offline_chunks: list[Path] = []
+    if args.teacher_mode in ("vllm_inline", "vllm_chunked"):
+        trace_dataset = ParquetTraceDataset(traces_dir=traces_dir, max_prompts=args.max_prompts)
+        num_samples = len(trace_dataset)
+    else:
+        offline_chunks = sorted(args.hidden_dir.glob("chunk_*.pt"))
+        if not offline_chunks:
+            raise FileNotFoundError(f"No chunk_*.pt files found in {args.hidden_dir} for --teacher-mode offline_dir")
+        manifest_path = args.hidden_dir / "manifest.json"
+        if manifest_path.exists():
+            num_samples = int(json.loads(manifest_path.read_text(encoding="utf-8")).get("num_prompts", len(offline_chunks) * 250))
+        else:
+            num_samples = len(offline_chunks) * args.chunk_prompts
+
+    micro_batches_per_epoch = max(1, math.ceil(num_samples / args.micro_batch_size))
+    total_opt_steps = max(1, math.ceil(micro_batches_per_epoch / args.grad_accum) * args.epochs)
     if args.dry_run_steps > 0:
         total_opt_steps = min(total_opt_steps, args.dry_run_steps)
 
@@ -952,11 +1584,12 @@ def main(argv: list[str] | None = None) -> int:
     if torch.cuda.is_available():
         try:
             optimizer = torch.optim.AdamW(drafter.parameters(), fused=True, **adamw_kwargs)
-            LOGGER.info("Using fused CUDA AdamW optimizer.")
+            LOGGER.info("Using fused CUDA AdamW optimizer (FP32 master weights).")
         except (TypeError, RuntimeError):
             optimizer = torch.optim.AdamW(drafter.parameters(), **adamw_kwargs)
     else:
         optimizer = torch.optim.AdamW(drafter.parameters(), **adamw_kwargs)
+
     warmup_steps = max(1, int(total_opt_steps * float(opt_cfg.get("warmup_ratio", 0.04))))
     min_lr_ratio = float(opt_cfg.get("min_lr_ratio", 0.1))
 
@@ -977,7 +1610,9 @@ def main(argv: list[str] | None = None) -> int:
             from safetensors.torch import load_file
 
             LOGGER.info("Resuming from draft-only checkpoint: %s", latest)
-            unwrap_module(drafter).load_state_dict(load_file(str(latest / "drafter.safetensors"), device=str(device)))
+            unwrap_module(drafter).load_state_dict(
+                load_file(str(latest / "drafter.safetensors"), device=str(device)), strict=False
+            )
             state = torch.load(latest / "trainer_state.pt", map_location="cpu", weights_only=False)
             optimizer.load_state_dict(state["optimizer"])
             if state.get("scheduler") is not None:
@@ -997,12 +1632,33 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             LOGGER.warning("torch.compile(drafter) unavailable (%s); continuing eager.", exc)
 
-    target_model, embed_tokens, lm_head, recorder = load_frozen_inkling2_target(cfg, device=device)
+    # Resolve teacher + shared target weights (~1.85 GiB BF16)
+    inline_teacher: VllmInkling2Teacher | None = None
+    shared_weights: SharedTargetWeights | None = None
+    if args.teacher_mode == "vllm_inline":
+        inline_teacher = VllmInkling2Teacher(
+            model_id=target_model_id,
+            max_model_len=max_seq_len,
+            gpu_memory_utilization=args.teacher_gpu_mem_util,
+            seed=seed,
+        )
+        assert inline_teacher.shared_weights is not None
+        shared_weights = inline_teacher.shared_weights.to(device)
+    elif args.teacher_mode == "offline_dir":
+        shared_path = args.hidden_dir / SHARED_WEIGHTS_FILENAME
+        if not shared_path.exists():
+            raise FileNotFoundError(f"Missing {shared_path} in --hidden-dir")
+        shared_weights = SharedTargetWeights.load(shared_path, device=device)
 
     loss_cfg = cfg.get("loss", {})
-    block_size = int(cfg.get("drafter", {}).get("dflash_block_size", 8))
-    k_slots = block_size - 1
-    anchor_budget = int(loss_cfg.get("anchor_positions_per_seq", 512))
+    drafter_cfg = cfg.get("drafter", {})
+    block_size = int(drafter_cfg.get("dflash_block_size", DEFAULT_BLOCK_SIZE))
+    mask_token_id = int(drafter_cfg.get("dflash_mask_token_id", DEFAULT_MASK_TOKEN_ID))
+    decay_factor = float(loss_cfg.get("dflash_loss_decay_factor", 7.0))
+    w_ce = float(loss_cfg.get("dflash_lilicorr_w_ce", 0.125))
+    w_margin = float(loss_cfg.get("dflash_lilicorr_w_margin", 0.125))
+    w_pen = float(loss_cfg.get("dflash_lilicorr_w_pen", 0.25))
+    margin_val = float(loss_cfg.get("dflash_lilicorr_margin", 2.0))
     max_grad_norm = float(opt_cfg.get("max_grad_norm", 1.0))
     keep_latest = int(cfg.get("checkpointing", {}).get("limit", 2))
     watchdog = SoftStopWatchdog(max_hours=float(cfg.get("training", {}).get("soft_stop_hours", 20.0)))
@@ -1018,226 +1674,296 @@ def main(argv: list[str] | None = None) -> int:
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(device)
 
+    def _run_batch_stream(batch_iter, epoch_idx: int, shared_w: SharedTargetWeights) -> None:
+        nonlocal global_step, samples_seen, tokens_processed, last_drive_sync_utc, soft_stopped
+        nonlocal micro_in_accum, accum_loss_t, step_tokens_t, last_metrics
+
+        for batch in batch_iter:
+            if preemption.preempted:
+                LOGGER.warning("Spot preemption signal (%s) received mid-step; flushing checkpoint.", preemption.received_signal)
+                save_draft_only_checkpoint(
+                    drafter=drafter,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    global_step=global_step,
+                    epoch=epoch_idx,
+                    samples_seen=samples_seen,
+                    local_ckpt_root=local_ckpt_root,
+                    drive_ckpt_root=drive_ckpt_root,
+                    keep_latest=keep_latest,
+                )
+                (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
+                    json.dumps(
+                        {
+                            "status": "preempted",
+                            "signal": preemption.received_signal,
+                            "global_step": global_step,
+                            "epoch": epoch_idx,
+                            "samples_seen": samples_seen,
+                            "elapsed_hours": watchdog.elapsed_hours(),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                soft_stopped = True
+                return
+
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            assistant_mask = batch["assistant_mask"].to(device, non_blocking=True)
+            assert_right_padded(attention_mask)
+            bsz, seq_len = input_ids.shape
+
+            if "target_hidden" in batch:
+                target_hidden = batch["target_hidden"].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+            else:
+                assert inline_teacher is not None
+                seq_lens = batch["seq_lens"].tolist()
+                hidden_rows = torch.zeros((bsz, seq_len, len(INKLING2_TAP_VISITS) * HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+                for b_i, slen in enumerate(seq_lens):
+                    tok_list = input_ids[b_i, :slen].tolist()
+                    hidden_rows[b_i, :slen] = inline_teacher.extract_sequence(tok_list, out_device=device)
+                target_hidden = hidden_rows
+
+            total_loss, last_metrics = compute_modelopt_lilicorr_loss(
+                drafter=drafter,
+                shared_weights=shared_w,
+                input_ids=input_ids,
+                assistant_mask=assistant_mask,
+                target_hidden=target_hidden,
+                block_size=block_size,
+                mask_token_id=mask_token_id,
+                num_anchors=args.num_anchors,
+                decay_factor=decay_factor,
+                w_ce=w_ce,
+                w_margin=w_margin,
+                w_pen=w_pen,
+                margin=margin_val,
+            )
+
+            loss_scaled = total_loss / float(args.grad_accum)
+            loss_scaled.backward()
+            accum_loss_t.add_(loss_scaled.detach().float())
+            step_tokens_t.add_(attention_mask.sum())
+            micro_in_accum += 1
+            samples_seen += bsz
+
+            if micro_in_accum < args.grad_accum:
+                continue
+
+            accum_loss = float(accum_loss_t.item())
+            tokens_processed += int(step_tokens_t.item())
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(drafter.parameters(), max_grad_norm).item())
+            if not math.isfinite(accum_loss) or not math.isfinite(grad_norm):
+                raise RuntimeError(f"Non-finite loss ({accum_loss}) or grad_norm ({grad_norm}) at step {global_step}")
+
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            global_step += 1
+            step_losses.append(accum_loss)
+            micro_in_accum = 0
+            accum_loss_t.zero_()
+            step_tokens_t.zero_()
+
+            elapsed_s = max(1e-6, time.monotonic() - t_start)
+            vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if torch.cuda.is_available() else 0.0
+
+            if global_step % 5 == 0 or global_step == 1:
+                LOGGER.info(
+                    "step=%d/%d loss=%.4f (orig=%.4f lili=%.4f) pref=%.2f (top1=%.2f ora=%.2f) "
+                    "grad=%.3f lr=%.2e tok/s=%.0f vram=%.2fGB",
+                    global_step,
+                    total_opt_steps,
+                    step_losses[-1],
+                    last_metrics.get("origin_loss", 0.0),
+                    last_metrics.get("lilicorr_loss", 0.0),
+                    last_metrics.get("lilicorr_selected_prefix", 0.0),
+                    last_metrics.get("lilicorr_top1_prefix", 0.0),
+                    last_metrics.get("lilicorr_oracle_prefix", 0.0),
+                    grad_norm,
+                    scheduler.get_last_lr()[0],
+                    tokens_processed / elapsed_s,
+                    vram_gb,
+                )
+
+            if global_step % 10 == 0 or global_step == total_opt_steps:
+                pct = 100.0 * global_step / max(1, total_opt_steps)
+                eta_h = (elapsed_s / max(1, global_step - start_step)) * max(0, total_opt_steps - global_step) / 3600.0
+                write_heartbeat(
+                    heartbeat_path,
+                    {
+                        "pid": os.getpid(),
+                        "status": "running",
+                        "teacher_mode": args.teacher_mode,
+                        "progress_pct": round(pct, 2),
+                        "step_or_shard": global_step,
+                        "total_steps": total_opt_steps,
+                        "loss": round(step_losses[-1], 5),
+                        "selected_prefix": round(last_metrics.get("lilicorr_selected_prefix", 0.0), 4),
+                        "top1_prefix": round(last_metrics.get("lilicorr_top1_prefix", 0.0), 4),
+                        "grad_norm": round(grad_norm, 5),
+                        "tok_per_sec": round(tokens_processed / elapsed_s, 1),
+                        "vram_gb": round(vram_gb, 2),
+                        "elapsed_h": round(elapsed_s / 3600.0, 3),
+                        "eta_h": round(eta_h, 3),
+                        "last_drive_sync_utc": last_drive_sync_utc,
+                    },
+                )
+
+            if args.dry_run_steps == 0 and global_step % args.ckpt_every == 0:
+                save_draft_only_checkpoint(
+                    drafter=drafter,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    global_step=global_step,
+                    epoch=epoch_idx,
+                    samples_seen=samples_seen,
+                    local_ckpt_root=local_ckpt_root,
+                    drive_ckpt_root=drive_ckpt_root,
+                    keep_latest=keep_latest,
+                )
+                last_drive_sync_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+            if args.dry_run_steps > 0 and global_step >= args.dry_run_steps:
+                return
+
+            if watchdog.should_stop() or preemption.preempted:
+                stop_tag = "preempted" if preemption.preempted else "soft_stopped"
+                LOGGER.warning("Stop triggered (%s) at %.2fh; syncing checkpoint & exiting cleanly.", stop_tag, watchdog.elapsed_hours())
+                save_draft_only_checkpoint(
+                    drafter=drafter,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    global_step=global_step,
+                    epoch=epoch_idx,
+                    samples_seen=samples_seen,
+                    local_ckpt_root=local_ckpt_root,
+                    drive_ckpt_root=drive_ckpt_root,
+                    keep_latest=keep_latest,
+                )
+                (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
+                    json.dumps(
+                        {
+                            "status": stop_tag,
+                            "global_step": global_step,
+                            "epoch": epoch_idx,
+                            "samples_seen": samples_seen,
+                            "elapsed_hours": watchdog.elapsed_hours(),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                soft_stopped = True
+                return
+
     try:
         drafter.train()
         optimizer.zero_grad(set_to_none=True)
         micro_in_accum = 0
         accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         step_tokens_t = torch.zeros((), device=device, dtype=torch.int64)
+        last_metrics: dict[str, float] = {}
 
         for epoch in range(start_epoch, args.epochs):
-            if batch_sampler is not None:
-                batch_sampler.set_epoch(epoch)
-            for batch in loader:
-                if preemption.preempted:
-                    LOGGER.warning("Spot preemption signal (%s) received mid-step; flushing checkpoint.", preemption.received_signal)
-                    save_draft_only_checkpoint(
-                        drafter=drafter,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        global_step=global_step,
-                        epoch=epoch,
-                        samples_seen=samples_seen,
-                        local_ckpt_root=local_ckpt_root,
-                        drive_ckpt_root=drive_ckpt_root,
-                        keep_latest=keep_latest,
-                    )
-                    resume_state = {
-                        "status": "preempted",
-                        "signal": preemption.received_signal,
-                        "global_step": global_step,
-                        "epoch": epoch,
-                        "samples_seen": samples_seen,
-                        "elapsed_hours": watchdog.elapsed_hours(),
-                    }
-                    (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
-                        json.dumps(resume_state, indent=2), encoding="utf-8"
-                    )
-                    soft_stopped = True
-                    break
-
-                input_ids = batch["input_ids"].to(device, non_blocking=True)
-                attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-                assistant_mask = batch["assistant_mask"].to(device, non_blocking=True)
-                assert_right_padded(attention_mask)
-
-                # Frozen target forward capturing visits [5, 23, 41, 48]
-                with torch.no_grad():
-                    _ = target_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-                    taps_dict = recorder.validate_and_pop()
-                    ordered_taps = [taps_dict[v] for v in INKLING2_TAP_VISITS]
-                    final_hidden = ordered_taps[-1]  # Visit 48 post-RMSNorm
-                    tok_embeds = embed_tokens(input_ids)
-
-                # Anchor-position slicing BEFORE lm_head (Double Logit-VRAM Fix)
-                anchor_lists = sample_anchor_positions(
-                    assistant_mask, max_anchors=anchor_budget, block_size=block_size
+            if args.teacher_mode == "vllm_inline":
+                assert trace_dataset is not None and shared_weights is not None
+                _run_batch_stream(
+                    _iter_inline_batches(
+                        trace_dataset,
+                        args.micro_batch_size,
+                        max_seq_len,
+                        epoch,
+                        seed,
+                        not args.no_length_bucket,
+                    ),
+                    epoch,
+                    shared_weights,
                 )
-                bsz, seq_len = input_ids.shape
-                gathered_taps: list[list[torch.Tensor]] = [[] for _ in range(len(ordered_taps))]
-                gathered_embeds: list[torch.Tensor] = []
-                gathered_teacher_h: list[torch.Tensor] = []
-                gathered_targets: list[torch.Tensor] = []
-                gathered_valid: list[torch.Tensor] = []
-
-                for b_idx, anchors in enumerate(anchor_lists):
-                    if anchors.numel() == 0:
-                        continue
-                    for t_i, tap in enumerate(ordered_taps):
-                        gathered_taps[t_i].append(tap[b_idx, anchors])
-                    gathered_embeds.append(tok_embeds[b_idx, anchors])
-
-                    offsets = torch.arange(1, k_slots + 1, device=device).unsqueeze(0)
-                    slot_pos = anchors.unsqueeze(1) + offsets  # [N_b, k]
-                    valid = slot_pos < seq_len
-                    clamped_pos = slot_pos.clamp(max=seq_len - 1)
-                    valid = valid & assistant_mask[b_idx, clamped_pos]
-
-                    # Teacher hidden at position t predicts token at t+1 (shifted by 1 from slot_pos)
-                    pred_pos = (slot_pos - 1).clamp(min=0, max=seq_len - 1)
-                    gathered_teacher_h.append(final_hidden[b_idx, pred_pos])
-                    gathered_targets.append(input_ids[b_idx, clamped_pos])
-                    gathered_valid.append(valid)
-
-                if not gathered_embeds:
-                    continue
-
-                tap_cat = [torch.cat(t_list, dim=0) for t_list in gathered_taps]
-                embed_cat = torch.cat(gathered_embeds, dim=0)
-                teacher_h_cat = torch.cat(gathered_teacher_h, dim=0)
-                targets_cat = torch.cat(gathered_targets, dim=0)
-                valid_cat = torch.cat(gathered_valid, dim=0)
-
-                dflash_h, lilicorr_h = drafter(tap_cat, embed_cat, use_correlator=True)
-                losses = compute_lilicorr_step_loss(
-                    dflash_hidden=dflash_h,
-                    lilicorr_hidden=lilicorr_h,
-                    teacher_target_hidden=teacher_h_cat,
-                    target_token_ids=targets_cat,
-                    valid_slot_mask=valid_cat,
-                    lm_head=lm_head,
-                    chunk_size=args.chunk_size,
-                    kl_weight=float(loss_cfg.get("kl_weight", 1.0)),
-                    ce_weight=float(loss_cfg.get("ce_weight", 0.25)),
-                    distractor_weight=float(loss_cfg.get("distractor_weight", 0.25)),
-                    hinge_loss=bool(loss_cfg.get("hinge_loss", True)),
-                    hinge_margin=float(loss_cfg.get("hinge_margin", 1.0)),
-                )
-
-                loss_scaled = losses["total"] / float(args.grad_accum)
-                loss_scaled.backward()
-                # Accumulate on GPU to avoid per-microbatch GPU->CPU synchronization stalls
-                accum_loss_t.add_(loss_scaled.detach().float())
-                step_tokens_t.add_(attention_mask.sum())
-                micro_in_accum += 1
-                samples_seen += bsz
-
-                if micro_in_accum < args.grad_accum:
-                    continue
-
-                accum_loss = float(accum_loss_t.item())
-                tokens_processed += int(step_tokens_t.item())
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(drafter.parameters(), max_grad_norm).item())
-                if not math.isfinite(accum_loss) or not math.isfinite(grad_norm):
-                    raise RuntimeError(f"Non-finite loss ({accum_loss}) or grad_norm ({grad_norm}) at step {global_step}")
-
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-                step_losses.append(accum_loss)
-                micro_in_accum = 0
-                accum_loss_t.zero_()
-                step_tokens_t.zero_()
-
-                elapsed_s = max(1e-6, time.monotonic() - t_start)
-                vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if torch.cuda.is_available() else 0.0
-
-                if global_step % 5 == 0 or global_step == 1:
-                    LOGGER.info(
-                        "step=%d/%d loss=%.4f grad_norm=%.4f lr=%.2e tok/s=%.0f peak_vram=%.2fGB",
-                        global_step,
-                        total_opt_steps,
-                        step_losses[-1],
-                        grad_norm,
-                        scheduler.get_last_lr()[0],
-                        tokens_processed / elapsed_s,
-                        vram_gb,
+            elif args.teacher_mode == "offline_dir":
+                assert shared_weights is not None
+                for chunk_path in offline_chunks:
+                    samples = torch.load(chunk_path, map_location="cpu", weights_only=False)
+                    ds = ChunkListDataset(samples)
+                    sampler = LengthBucketBatchSampler(
+                        ds.sample_lengths(max_seq_len=max_seq_len),
+                        batch_size=args.micro_batch_size,
+                        seed=seed + epoch,
                     )
+                    loader = DataLoader(
+                        ds,
+                        batch_sampler=sampler,
+                        num_workers=0,
+                        collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+                    )
+                    _run_batch_stream(loader, epoch, shared_weights)
+                    del samples, ds, loader
+                    gc.collect()
+                    if soft_stopped or (args.dry_run_steps > 0 and global_step >= args.dry_run_steps):
+                        break
+            else:
+                # vllm_chunked: extract rolling chunk -> close vLLM -> train -> delete chunk (<= 20 GB disk)
+                assert trace_dataset is not None
+                args.hidden_dir.mkdir(parents=True, exist_ok=True)
+                shared_path = args.hidden_dir / SHARED_WEIGHTS_FILENAME
+                rng = random.Random(seed + epoch)
+                all_indices = list(range(len(trace_dataset)))
+                rng.shuffle(all_indices)
 
-                if global_step % 10 == 0 or global_step == total_opt_steps:
-                    pct = 100.0 * global_step / max(1, total_opt_steps)
-                    eta_h = (elapsed_s / max(1, global_step - start_step)) * max(0, total_opt_steps - global_step) / 3600.0
-                    write_heartbeat(
-                        heartbeat_path,
-                        {
-                            "pid": os.getpid(),
-                            "status": "running",
-                            "progress_pct": round(pct, 2),
-                            "step_or_shard": global_step,
-                            "total_steps": total_opt_steps,
-                            "loss": round(step_losses[-1], 5),
-                            "grad_norm": round(grad_norm, 5),
-                            "tok_per_sec": round(tokens_processed / elapsed_s, 1),
-                            "vram_gb": round(vram_gb, 2),
-                            "elapsed_h": round(elapsed_s / 3600.0, 3),
-                            "eta_h": round(eta_h, 3),
-                            "last_drive_sync_utc": last_drive_sync_utc,
-                        },
-                    )
+                for c_idx, offset in enumerate(range(0, len(all_indices), args.chunk_prompts)):
+                    sub_idx = all_indices[offset : offset + args.chunk_prompts]
+                    chunk_records = []
+                    for i in sub_idx:
+                        rec = trace_dataset[i]
+                        full_ids = (list(rec["prompt_token_ids"]) + list(rec["completion_token_ids"]))[:max_seq_len]
+                        p_len = min(len(rec["prompt_token_ids"]), len(full_ids))
+                        if len(full_ids) > p_len:
+                            chunk_records.append({"input_ids": full_ids, "prompt_len": p_len})
 
-                if args.dry_run_steps == 0 and global_step % args.ckpt_every == 0:
-                    save_draft_only_checkpoint(
-                        drafter=drafter,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        global_step=global_step,
-                        epoch=epoch,
-                        samples_seen=samples_seen,
-                        local_ckpt_root=local_ckpt_root,
-                        drive_ckpt_root=drive_ckpt_root,
-                        keep_latest=keep_latest,
-                    )
-                    last_drive_sync_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    chunk_path = args.hidden_dir / f"rolling_e{epoch}_c{c_idx:04d}.pt"
+                    with VllmInkling2Teacher(
+                        model_id=target_model_id,
+                        max_model_len=max_seq_len,
+                        gpu_memory_utilization=0.55,
+                        seed=seed,
+                    ) as chunk_teacher:
+                        if not shared_path.exists():
+                            assert chunk_teacher.shared_weights is not None
+                            chunk_teacher.shared_weights.save(shared_path)
+                        info = extract_chunk_to_file(
+                            chunk_teacher, chunk_records, chunk_path, max_disk_gb=args.max_disk_gb
+                        )
+                        LOGGER.info("Rolling chunk %s extracted: %s", chunk_path.name, info)
 
-                if args.dry_run_steps > 0 and global_step >= args.dry_run_steps:
-                    break
+                    if shared_weights is None:
+                        shared_weights = SharedTargetWeights.load(shared_path, device=device)
 
-                if watchdog.should_stop() or preemption.preempted:
-                    stop_tag = "preempted" if preemption.preempted else "soft_stopped"
-                    LOGGER.warning(
-                        "Stop triggered (%s) at %.2fh; syncing checkpoint & exiting cleanly.",
-                        stop_tag,
-                        watchdog.elapsed_hours(),
+                    samples = torch.load(chunk_path, map_location="cpu", weights_only=False)
+                    ds = ChunkListDataset(samples)
+                    sampler = LengthBucketBatchSampler(
+                        ds.sample_lengths(max_seq_len=max_seq_len),
+                        batch_size=args.micro_batch_size,
+                        seed=seed + epoch + c_idx,
                     )
-                    save_draft_only_checkpoint(
-                        drafter=drafter,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        global_step=global_step,
-                        epoch=epoch,
-                        samples_seen=samples_seen,
-                        local_ckpt_root=local_ckpt_root,
-                        drive_ckpt_root=drive_ckpt_root,
-                        keep_latest=keep_latest,
+                    loader = DataLoader(
+                        ds,
+                        batch_sampler=sampler,
+                        num_workers=0,
+                        collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
                     )
-                    resume_state = {
-                        "status": stop_tag,
-                        "global_step": global_step,
-                        "epoch": epoch,
-                        "samples_seen": samples_seen,
-                        "elapsed_hours": watchdog.elapsed_hours(),
-                    }
-                    (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
-                        json.dumps(resume_state, indent=2), encoding="utf-8"
-                    )
-                    soft_stopped = True
-                    break
+                    _run_batch_stream(loader, epoch, shared_weights)
+                    del samples, ds, loader
+                    chunk_path.unlink(missing_ok=True)
+                    gc.collect()
+                    if soft_stopped or (args.dry_run_steps > 0 and global_step >= args.dry_run_steps):
+                        break
 
             if soft_stopped or (args.dry_run_steps > 0 and global_step >= args.dry_run_steps):
                 break
 
-        # Gate G4.2 20-step dry-run verification
+        # Gate G4.2 dry-run report
         if args.dry_run_steps > 0:
             peak_vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if torch.cuda.is_available() else 0.0
             gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -1246,6 +1972,7 @@ def main(argv: list[str] | None = None) -> int:
             last_avg = sum(step_losses[-min(5, len(step_losses)) :]) / max(1, min(5, len(step_losses)))
             g42_report = {
                 "gate": "G4.2",
+                "teacher_mode": args.teacher_mode,
                 "steps_completed": len(step_losses),
                 "first_5_avg_loss": first_avg,
                 "last_5_avg_loss": last_avg,
@@ -1279,6 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "pid": os.getpid(),
                     "status": "completed",
+                    "teacher_mode": args.teacher_mode,
                     "progress_pct": 100.0,
                     "step_or_shard": global_step,
                     "export_audit": audit,
@@ -1286,7 +2014,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     finally:
         preemption.uninstall()
-        recorder.detach()
+        if inline_teacher is not None:
+            inline_teacher.close()
 
     return 0
 

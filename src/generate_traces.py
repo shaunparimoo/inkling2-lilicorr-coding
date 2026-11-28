@@ -20,6 +20,7 @@ import sys
 import time
 import zlib
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -265,8 +266,15 @@ def _render_chat_prompt_ids(
             tokenize=True,
             add_generation_prompt=True,
         )
-    if isinstance(ids, dict) and "input_ids" in ids:
+    # transformers >= 5.x returns a BatchEncoding (Mapping) with "input_ids"
+    if isinstance(ids, Mapping) and "input_ids" in ids:
         ids = ids["input_ids"]
+    elif hasattr(ids, "input_ids"):
+        ids = ids.input_ids
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if isinstance(ids, (list, tuple)) and len(ids) > 0 and isinstance(ids[0], (list, tuple)):
+        ids = ids[0]
     return [int(x) for x in ids]
 
 
