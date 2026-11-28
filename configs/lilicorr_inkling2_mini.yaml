@@ -18,9 +18,17 @@ experiment:
 
 target_model:
   model_name_or_path: thinkingmachines/Inkling-2-Mini
-  # Verified live Stage 0: nested under config.text_config
+  # Verified live Stage 0: nested under config.text_config; HF text backbone at model.model.language_model,
+  # lm_head already unpadded to 200,058 out_features.
+  # Gate 0 finding: checkpoint uses quant_method: "modelopt" (mixed NVFP4/MXFP8), which transformers 5.24.1
+  # does not natively load; vLLM loads native Blackwell NVFP4 in 7.91s at 17.6 GiB VRAM
+  # (FULL_AND_PIECEWISE = 245.22 tok/s vs PIECEWISE = 154.82 tok/s). Use Option C vLLM NVFP4
+  # hidden-state extraction if HF teacher fails weight/logit sanity check.
   architecture: Inkling2LoopForConditionalGeneration
   auto_model_class: AutoModelForMultimodalLM
+  quant_method: modelopt
+  hf_nvfp4_fallback: OPTION_C_VLLM_NVFP4_EXTRACTION
+  vllm_cudagraph_mode: FULL_AND_PIECEWISE
   torch_dtype: bfloat16
   use_cache: false
   delete_vision_tower: true          # Delete vision_tower / visual immediately to reclaim VRAM
@@ -53,10 +61,8 @@ drafter:
   projector_type: lilicorr           # DFlash + 2-layer LiLiCorr lattice correlator (arXiv:2608.20530)
   dflash_block_size: 8               # Locked for k=7 (strict 1:1 parity with bundled DSpark)
   num_speculative_tokens: 7          # k <= dflash_block_size - 1
-  # STAGE-0-VERIFY: dflash_mask_token_id MUST be an unused valid token ID < 200058
-  # (must NOT overlap reserved special tokens 200000..200057 or padded vocab >= 200058;
-  # verify unused ID directly in the live Inkling-2-Mini tokenizer before Stage 4 launch).
-  dflash_mask_token_id: null
+  # Locked from live Gate 0 Inkling-2-Mini tokenizer audit: <|unused_200007|> (< 200058, outside reserved tokens)
+  dflash_mask_token_id: 200007
   dflash_self_logit_distillation: false
   dflash_fp32_master_weights: true
   hidden_size: 2304

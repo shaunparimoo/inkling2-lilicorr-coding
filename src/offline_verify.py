@@ -381,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
         )
     finally:
-        recorder.detach()
+        recorder.remove()
 
     greedy_exact_matches = 0
     if args.temperature <= 0.0:

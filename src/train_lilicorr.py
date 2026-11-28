@@ -498,6 +498,77 @@ def build_drafter_module(cfg: dict[str, Any]) -> nn.Module:
 # ---------------------------------------------------------------------------
 
 
+def _from_pretrained_bf16(loader_cls: Any, model_id: str, **kwargs: Any) -> Any:
+    """Call `from_pretrained(..., dtype=torch.bfloat16)` with fallback for older transformers."""
+    try:
+        return loader_cls.from_pretrained(model_id, dtype=torch.bfloat16, **kwargs)
+    except TypeError:
+        return loader_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16, **kwargs)
+
+
+def _drop_vision_tower(model: nn.Module) -> list[str]:
+    """Delete vision encoder modules from `model` and `model.model` to reclaim VRAM."""
+    dropped: list[str] = []
+    vision_attrs = ("vision_tower", "visual", "vision_model", "multi_modal_projector")
+    for prefix, container in (("", model), ("model.", getattr(model, "model", None))):
+        if container is None:
+            continue
+        for vis_attr in vision_attrs:
+            if hasattr(container, vis_attr):
+                LOGGER.info("Deleting vision encoder attribute '%s%s' to save VRAM", prefix, vis_attr)
+                delattr(container, vis_attr)
+                dropped.append(f"{prefix}{vis_attr}")
+    return dropped
+
+
+def _resolve_language_model_parts(model: Any) -> tuple[Any, Any, Any, Any]:
+    """Locate (language_model, decoder_layers, final_norm, lm_head) on HF Inkling-2-Mini.
+
+    Live transformers 5.24.1 `Inkling2LoopForConditionalGeneration` nests the text
+    backbone under `model.model.language_model.{layers, norm}` with `model.lm_head`
+    (already unpadded to 200,058 out_features). Keeps fallbacks for flat/mock models.
+    """
+    candidates: list[Any] = []
+    outer_model = getattr(model, "model", None)
+    if outer_model is not None:
+        if getattr(outer_model, "language_model", None) is not None:
+            candidates.append(outer_model.language_model)
+        candidates.append(outer_model)
+    if getattr(model, "language_model", None) is not None:
+        lm_direct = model.language_model
+        if getattr(lm_direct, "model", None) is not None:
+            candidates.append(lm_direct.model)
+        candidates.append(lm_direct)
+    candidates.append(model)
+
+    lm = None
+    layers = None
+    norm = None
+    for cand in candidates:
+        c_layers = getattr(cand, "layers", None)
+        c_norm = getattr(cand, "norm", None)
+        if c_layers is not None and c_norm is not None:
+            lm = cand
+            layers = c_layers
+            norm = c_norm
+            break
+
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None and outer_model is not None:
+        lm_head = getattr(outer_model, "lm_head", None)
+    if lm_head is None and lm is not None:
+        lm_head = getattr(lm, "lm_head", None)
+    if lm_head is None and hasattr(model, "get_output_embeddings"):
+        lm_head = model.get_output_embeddings()
+
+    if lm is None or layers is None or norm is None or lm_head is None:
+        raise RuntimeError(
+            f"Could not resolve Inkling-2-Mini submodules: layers={layers is not None}, "
+            f"norm={norm is not None}, lm_head={lm_head is not None}"
+        )
+    return lm, layers, norm, lm_head
+
+
 def load_frozen_inkling2_target(
     cfg: dict[str, Any],
     device: torch.device,
@@ -513,30 +584,29 @@ def load_frozen_inkling2_target(
     try:
         from transformers import AutoModelForMultimodalLM
 
-        model = AutoModelForMultimodalLM.from_pretrained(
+        model = _from_pretrained_bf16(
+            AutoModelForMultimodalLM,
             model_id,
-            torch_dtype=torch.bfloat16,
             trust_remote_code=True,
             token=token,
         )
     except Exception:
-        model = AutoModelForCausalLM.from_pretrained(
+        model = _from_pretrained_bf16(
+            AutoModelForCausalLM,
             model_id,
-            torch_dtype=torch.bfloat16,
             trust_remote_code=True,
             token=token,
         )
 
     # Immediately delete vision encoder to reclaim VRAM (Section 5.3)
-    for vis_attr in ("vision_tower", "visual", "vision_model"):
-        if hasattr(model, vis_attr):
-            LOGGER.info("Deleting vision encoder attribute '%s' to save VRAM", vis_attr)
-            delattr(model, vis_attr)
+    _drop_vision_tower(model)
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    if hasattr(model, "gradient_checkpointing_disable"):
+    if hasattr(model, "activation_checkpointing_disable"):
+        model.activation_checkpointing_disable()
+    elif hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()
     if hasattr(model, "config"):
         model.config.use_cache = False
@@ -548,20 +618,8 @@ def load_frozen_inkling2_target(
         p.requires_grad_(False)
     model.to(device)
 
-    # Locate language_model, decoder layers, final_norm, embed_tokens, lm_head
-    # STAGE-0-VERIFY: confirm exact attribute nesting from stage0_report.json
-    lm = getattr(model, "language_model", None) or getattr(model, "model", model)
-    inner_lm = getattr(lm, "model", lm)
-    decoder_layers = getattr(inner_lm, "layers", None)
-    final_norm = getattr(inner_lm, "norm", None)
+    inner_lm, decoder_layers, final_norm, lm_head = _resolve_language_model_parts(model)
     embed_tokens = getattr(inner_lm, "embed_tokens", None) or model.get_input_embeddings()
-    lm_head = getattr(model, "lm_head", None) or getattr(lm, "lm_head", None) or model.get_output_embeddings()
-
-    if decoder_layers is None or final_norm is None or lm_head is None:
-        raise RuntimeError(
-            "Could not locate language_model.layers / norm / lm_head on target model. "
-            "Check stage0_report.json attribute paths."
-        )
 
     tap_visits = tuple(int(v) for v in target_cfg.get("tap_visits", INKLING2_TAP_VISITS))
     recorder = LoopedVisitTapRecorder(
@@ -641,7 +699,8 @@ def compute_lilicorr_step_loss(
             soft_cap=LOGIT_SOFT_CAP,
             unpadded_vocab_size=UNPADDED_VOCAB_SIZE,
         )
-        valid_logits = logits_fp32[..., :UNPADDED_VOCAB_SIZE]
+        valid_vocab = min(logits_fp32.shape[-1], UNPADDED_VOCAB_SIZE)
+        valid_logits = logits_fp32[..., :valid_vocab]
         log_probs = F.log_softmax(valid_logits, dim=-1)
 
         # Standard cross-entropy on ground-truth next token

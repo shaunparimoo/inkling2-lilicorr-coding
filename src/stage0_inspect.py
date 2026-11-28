@@ -456,11 +456,12 @@ def _parse_spec_tau_from_prometheus(metrics_text: str) -> dict[str, float]:
     return {"drafts": drafts, "accepted": accepted, "tau": round(tau, 4)}
 
 
-def run_vllm_check(model_id: str, port: int = 8000) -> dict[str, Any]:
+def run_vllm_check(model_id: str, port: int = 8000, startup_timeout_s: int = 600) -> dict[str, Any]:
     """Gate G0.2: vLLM source probe + live AR & DSpark smoke test + CUDA graph check."""
     report: dict[str, Any] = {
         "gate": "G0.2",
         "timestamp_utc": _utc_now(),
+        "startup_timeout_s": startup_timeout_s,
         "source_probe": _probe_vllm_sources(),
     }
 
@@ -511,7 +512,13 @@ def run_vllm_check(model_id: str, port: int = 8000) -> dict[str, Any]:
         cmd = common_flags + extra_flags
         arm_res: dict[str, Any] = {"arm": name, "cmd": cmd}
         try:
-            start_vllm_server(cmd, log_path=log_path, pid_path=pid_path, health_url=f"{base_url}/health", timeout_s=420)
+            start_vllm_server(
+                cmd,
+                log_path=log_path,
+                pid_path=pid_path,
+                health_url=f"{base_url}/health",
+                timeout_s=startup_timeout_s,
+            )
             pre_metrics = _http_get_text(f"{base_url}/metrics")
             t0 = time.monotonic()
             total_tokens = 0
@@ -573,6 +580,10 @@ def run_vllm_check(model_id: str, port: int = 8000) -> dict[str, Any]:
         "ar_piecewise",
         ["--compilation-config", '{"cudagraph_mode": "PIECEWISE"}'],
     )
+    report["ar_full_and_piecewise"] = _run_smoke_arm(
+        "ar_full_and_piecewise",
+        ["--compilation-config", '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'],
+    )
     report["dspark_piecewise"] = _run_smoke_arm(
         "dspark_piecewise",
         [
@@ -596,6 +607,8 @@ def run_vllm_check(model_id: str, port: int = 8000) -> dict[str, Any]:
         ["--enforce-eager", "--speculative-config", dspark_cfg],
     )
 
+    ap = report["ar_piecewise"]
+    afp = report["ar_full_and_piecewise"]
     dp = report["dspark_piecewise"]
     dfp = report["dspark_full_and_piecewise"]
     de = report["dspark_eager"]
@@ -617,10 +630,39 @@ def run_vllm_check(model_id: str, port: int = 8000) -> dict[str, Any]:
     )
     tau_ok = best_cg.get("status") == "ok" and best_cg.get("tau", 0.0) > 2.0
     teardown_ok = best_cg.get("post_teardown_vram_mib", 999999) < 500
+    ar_ok = afp.get("status") == "ok" or ap.get("status") == "ok"
+    if afp.get("status") == "ok" and dfp.get("status") == "ok" and afp.get("aggregate_tps", 0.0) > 0:
+        report["dspark_vs_ar_full_and_piecewise_speedup"] = round(
+            dfp["aggregate_tps"] / afp["aggregate_tps"], 3
+        )
     report["cudagraph_faster_than_eager"] = cudagraph_faster
-    report["passed"] = bool(tau_ok and teardown_ok and report["ar_piecewise"].get("status") == "ok")
+    report["passed"] = bool(tau_ok and teardown_ok and ar_ok)
     report["serving_sku_recommendation"] = "G4_LOCKED" if report["passed"] else "H100_FALLBACK"
     return report
+
+
+def _from_pretrained_bf16(loader_cls: Any, model_id: str, **kwargs: Any) -> Any:
+    """Call `from_pretrained(..., dtype=torch.bfloat16)` with fallback for older transformers."""
+    import torch
+
+    try:
+        return loader_cls.from_pretrained(model_id, dtype=torch.bfloat16, **kwargs)
+    except TypeError:
+        return loader_cls.from_pretrained(model_id, torch_dtype=torch.bfloat16, **kwargs)
+
+
+def _drop_vision_tower(model: Any) -> list[str]:
+    """Delete vision encoder modules from `model` and `model.model` to reclaim VRAM."""
+    dropped: list[str] = []
+    vision_attrs = ("vision_tower", "visual", "vision_model", "multi_modal_projector")
+    for prefix, container in (("", model), ("model.", getattr(model, "model", None))):
+        if container is None:
+            continue
+        for attr in vision_attrs:
+            if hasattr(container, attr):
+                delattr(container, attr)
+                dropped.append(f"{prefix}{attr}")
+    return dropped
 
 
 def _load_hf_teacher_bf16(model_id: str, hf_token: str | None) -> tuple[Any, Any]:
@@ -639,39 +681,157 @@ def _load_hf_teacher_bf16(model_id: str, hf_token: str | None) -> tuple[Any, Any
         loader_cls = AutoModelForCausalLM
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token, trust_remote_code=True)
-    model = loader_cls.from_pretrained(
+    model = _from_pretrained_bf16(
+        loader_cls,
         model_id,
         token=hf_token,
-        torch_dtype=torch.bfloat16,
         device_map="cuda:0",
         trust_remote_code=True,
     )
-    # Delete vision encoder to reclaim VRAM
-    for attr in ("vision_tower", "visual", "vision_model", "multi_modal_projector"):
-        if hasattr(model, attr):
-            delattr(model, attr)
+    _drop_vision_tower(model)
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
-    if hasattr(model, "gradient_checkpointing_disable"):
+    if hasattr(model, "activation_checkpointing_disable"):
+        model.activation_checkpointing_disable()
+    elif hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()
     torch.cuda.empty_cache()
     return model, tokenizer
 
 
 def _resolve_language_model_parts(model: Any) -> tuple[Any, Any, Any, Any]:
-    """Locate (language_model, decoder_layers, final_norm, lm_head) on HF Inkling-2-Mini."""
-    lm = getattr(model, "language_model", None) or getattr(model, "model", model)
-    inner = getattr(lm, "model", lm)
-    layers = getattr(inner, "layers", None)
-    norm = getattr(inner, "norm", None)
-    lm_head = getattr(model, "lm_head", None) or getattr(lm, "lm_head", None)
-    if layers is None or norm is None or lm_head is None:
+    """Locate (language_model, decoder_layers, final_norm, lm_head) on HF Inkling-2-Mini.
+
+    Live transformers 5.24.1 `Inkling2LoopForConditionalGeneration` nests the text
+    backbone at `model.model.language_model.{layers, norm}` with `model.lm_head`
+    (already unpadded to 200,058 out_features). Keeps fallbacks for flat/mock models.
+    """
+    candidates: list[Any] = []
+    outer_model = getattr(model, "model", None)
+    if outer_model is not None:
+        if getattr(outer_model, "language_model", None) is not None:
+            candidates.append(outer_model.language_model)
+        candidates.append(outer_model)
+    if getattr(model, "language_model", None) is not None:
+        lm_direct = model.language_model
+        if getattr(lm_direct, "model", None) is not None:
+            candidates.append(lm_direct.model)
+        candidates.append(lm_direct)
+    candidates.append(model)
+
+    lm = None
+    layers = None
+    norm = None
+    for cand in candidates:
+        c_layers = getattr(cand, "layers", None)
+        c_norm = getattr(cand, "norm", None)
+        if c_layers is not None and c_norm is not None:
+            lm = cand
+            layers = c_layers
+            norm = c_norm
+            break
+
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None and outer_model is not None:
+        lm_head = getattr(outer_model, "lm_head", None)
+    if lm_head is None and lm is not None:
+        lm_head = getattr(lm, "lm_head", None)
+    if lm_head is None and hasattr(model, "get_output_embeddings"):
+        lm_head = model.get_output_embeddings()
+
+    if lm is None or layers is None or norm is None or lm_head is None:
         raise AttributeError(
             f"Could not resolve Inkling-2-Mini submodules: layers={layers is not None}, "
             f"norm={norm is not None}, lm_head={lm_head is not None}"
         )
     return lm, layers, norm, lm_head
+
+
+def _check_hf_quantization_and_logit_sanity(
+    model: Any,
+    layers: Any,
+    lm_head: Any,
+    sample_hidden: Any,
+) -> dict[str, Any]:
+    """Detect skipped HF `modelopt` NVFP4 quantization, packed raw weights, or garbage logits."""
+    import torch
+    import torch.nn.functional as F
+
+    cfg = getattr(model, "config", None)
+    qcfg = getattr(cfg, "quantization_config", None) if cfg is not None else None
+    if qcfg is None and cfg is not None and getattr(cfg, "text_config", None) is not None:
+        qcfg = getattr(cfg.text_config, "quantization_config", None)
+    quant_method = None
+    if isinstance(qcfg, dict):
+        quant_method = qcfg.get("quant_method")
+    elif qcfg is not None:
+        quant_method = getattr(qcfg, "quant_method", None)
+
+    packed_quant_dtypes = {torch.uint8, torch.int8}
+    for fp8_name in ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz"):
+        dt = getattr(torch, fp8_name, None)
+        if dt is not None:
+            packed_quant_dtypes.add(dt)
+
+    packed_param_names: list[str] = []
+    nonfinite_param_names: list[str] = []
+    for name, tensor in list(layers.named_parameters()) + list(layers.named_buffers()):
+        if tensor.dtype in packed_quant_dtypes:
+            packed_param_names.append(f"{name}:{tensor.dtype}")
+        elif tensor.is_floating_point() and not torch.isfinite(tensor).all():
+            nonfinite_param_names.append(name)
+
+    with torch.no_grad():
+        raw_logits = lm_head(sample_hidden)
+        soft_logits = apply_softcap_and_vocab_mask(
+            raw_logits,
+            soft_cap=LOGIT_SOFT_CAP,
+            unpadded_vocab_size=UNPADDED_VOCAB_SIZE,
+        )
+        valid_vocab = min(soft_logits.shape[-1], UNPADDED_VOCAB_SIZE)
+        valid_logits = soft_logits[..., :valid_vocab].reshape(-1, valid_vocab)
+        logits_finite = bool(torch.isfinite(valid_logits).all().item())
+        if logits_finite:
+            logits_std = float(valid_logits.std().item())
+            logits_range = float((valid_logits.max() - valid_logits.min()).item())
+            log_probs = F.log_softmax(valid_logits, dim=-1)
+            probs = log_probs.exp()
+            mean_entropy = float((-(probs * log_probs).sum(dim=-1)).mean().item())
+        else:
+            logits_std = float("nan")
+            logits_range = float("nan")
+            mean_entropy = float("nan")
+
+    reasons: list[str] = []
+    if quant_method == "modelopt":
+        reasons.append("config quantization_config.quant_method=='modelopt' (skipped by HF transformers)")
+    if packed_param_names:
+        reasons.append(f"detected {len(packed_param_names)} packed/low-bit tensors in decoder layers")
+    if nonfinite_param_names:
+        reasons.append(f"detected {len(nonfinite_param_names)} non-finite parameters")
+    if not logits_finite:
+        reasons.append("non-finite (NaN/Inf) logits produced by HF forward pass")
+    elif logits_std < 1e-3 or logits_range < 1e-2:
+        reasons.append(f"collapsed/constant logits (std={logits_std:.6f}, range={logits_range:.6f})")
+    elif mean_entropy > 10.5:
+        reasons.append(f"near-uniform/garbage logits (mean_entropy={mean_entropy:.3f} > 10.5)")
+
+    hf_teacher_faithful = len(reasons) == 0
+    return {
+        "quant_method": quant_method,
+        "lm_head_out_features": int(raw_logits.shape[-1]),
+        "packed_quant_tensor_count": len(packed_param_names),
+        "packed_quant_tensor_samples": packed_param_names[:10],
+        "nonfinite_param_count": len(nonfinite_param_names),
+        "logits_finite": logits_finite,
+        "logits_std": round(logits_std, 6) if logits_finite else None,
+        "logits_range": round(logits_range, 6) if logits_finite else None,
+        "logits_mean_entropy": round(mean_entropy, 4) if logits_finite else None,
+        "hf_teacher_faithful": hf_teacher_faithful,
+        "issues": reasons,
+        "recommendation": None if hf_teacher_faithful else "OPTION_C_VLLM_NVFP4_EXTRACTION",
+    }
 
 
 def run_taps_check(
@@ -707,7 +867,7 @@ def run_taps_check(
         pass
 
     model, tokenizer = _load_hf_teacher_bf16(model_id, hf_token)
-    lm, layers, norm, _ = _resolve_language_model_parts(model)
+    lm, layers, norm, lm_head = _resolve_language_model_parts(model)
 
     prompt = (
         "Write a clean Python implementation of Dijkstra's shortest path algorithm using heapq, "
@@ -723,7 +883,7 @@ def run_taps_check(
     attn_mask = torch.ones_like(input_ids)
     assert_right_padded(attn_mask)
 
-    with LoopedVisitTapRecorder(lm, layers, norm, target_visits=INKLING2_TAP_VISITS) as recorder:
+    with LoopedVisitTapRecorder(lm, layers, norm, tap_visits=INKLING2_TAP_VISITS) as recorder:
         with torch.no_grad():
             _ = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
         taps = recorder.validate_and_pop()
@@ -733,12 +893,20 @@ def run_taps_check(
     shapes_ok = all(list(v.shape) == [1, 128, HIDDEN_SIZE] for v in taps.values())
     report["shapes_ok"] = shapes_ok
 
+    # Explicit HF weight/logit sanity check (detects skipped modelopt NVFP4 quantization)
+    quant_sanity = _check_hf_quantization_and_logit_sanity(
+        model, layers, lm_head, taps[INKLING2_TAP_VISITS[-1]][:, -16:, :]
+    )
+    report["hf_quant_sanity"] = quant_sanity
+    if not quant_sanity["hf_teacher_faithful"]:
+        report["recommendation"] = "OPTION_C_VLLM_NVFP4_EXTRACTION"
+
     # Right-padding invariance check (append 16 right-pad tokens)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     padded_ids = torch.cat([input_ids, torch.full((1, 16), pad_id, device=input_ids.device, dtype=input_ids.dtype)], dim=1)
     padded_mask = torch.cat([attn_mask, torch.zeros((1, 16), device=attn_mask.device, dtype=attn_mask.dtype)], dim=1)
     assert_right_padded(padded_mask)
-    with LoopedVisitTapRecorder(lm, layers, norm, target_visits=INKLING2_TAP_VISITS) as recorder:
+    with LoopedVisitTapRecorder(lm, layers, norm, tap_visits=INKLING2_TAP_VISITS) as recorder:
         with torch.no_grad():
             _ = model(input_ids=padded_ids, attention_mask=padded_mask, use_cache=False)
         padded_taps = recorder.validate_and_pop()
@@ -778,7 +946,12 @@ def run_taps_check(
     del model
     torch.cuda.empty_cache()
 
-    report["passed"] = bool(shapes_ok and right_pad_ok and (ref_ok if reference_taps_path else True))
+    report["passed"] = bool(
+        shapes_ok
+        and right_pad_ok
+        and quant_sanity["hf_teacher_faithful"]
+        and (ref_ok if reference_taps_path else True)
+    )
     return report
 
 
@@ -837,15 +1010,23 @@ def run_vram_check(
     t_start = time.monotonic()
     oom_hit = False
     error_msg: str | None = None
+    quant_sanity: dict[str, Any] | None = None
 
     try:
         for _step in range(steps):
             input_ids = torch.randint(10, UNPADDED_VOCAB_SIZE - 10, (batch_size, seq_len), device="cuda:0")
             attn_mask = torch.ones_like(input_ids)
-            with LoopedVisitTapRecorder(lm, layers, norm, target_visits=INKLING2_TAP_VISITS) as recorder:
+            with LoopedVisitTapRecorder(lm, layers, norm, tap_visits=INKLING2_TAP_VISITS) as recorder:
                 with torch.no_grad():
                     _ = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
                 taps = recorder.validate_and_pop()
+
+            if quant_sanity is None:
+                quant_sanity = _check_hf_quantization_and_logit_sanity(
+                    model, layers, lm_head, taps[INKLING2_TAP_VISITS[-1]][:1, -16:, :]
+                )
+                if not quant_sanity["hf_teacher_faithful"]:
+                    break
 
             # Slice sampled anchor positions BEFORE lm_head
             pos_idx = torch.linspace(0, seq_len - 1, steps=anchor_positions, device="cuda:0").long()
@@ -876,7 +1057,9 @@ def run_vram_check(
     peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
     tok_per_sec = total_tokens / elapsed if not oom_hit and error_msg is None else 0.0
 
-    if oom_hit or error_msg is not None or tok_per_sec < 2500.0:
+    if quant_sanity is not None and not quant_sanity["hf_teacher_faithful"]:
+        recommendation = "OPTION_C_VLLM_NVFP4_EXTRACTION"
+    elif oom_hit or error_msg is not None or tok_per_sec < 2500.0:
         recommendation = "OPTION_C_RING_BUFFER"
     elif is_h100 and peak_vram_gb <= 74.0 and tok_per_sec >= 6000.0:
         recommendation = "OPTION_A_H100"
@@ -891,6 +1074,7 @@ def run_vram_check(
         {
             "oom_hit": oom_hit,
             "error": error_msg,
+            "hf_quant_sanity": quant_sanity,
             "peak_vram_gb": round(peak_vram_gb, 2),
             "throughput_tok_per_sec": round(tok_per_sec, 1),
             "recommendation": recommendation,
@@ -1016,6 +1200,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-id", type=str, default="thinkingmachines/Inkling-2-Mini", help="Target HF model ID.")
     parser.add_argument("--modelopt-dir", type=Path, default=Path("/content/Model-Optimizer"), help="Cloned Model-Optimizer path.")
     parser.add_argument("--reference-taps", type=Path, default=None, help="Optional .pt file with vLLM reference taps for G0.3.")
+    parser.add_argument(
+        "--vllm-startup-timeout",
+        type=int,
+        default=600,
+        help="vLLM server health startup timeout in seconds (default: 600 for cold FlashInfer JIT).",
+    )
     parser.add_argument("--output-json", type=Path, default=None, help="Output path for stage0_report.json.")
     return parser.parse_args(argv)
 
@@ -1050,7 +1240,7 @@ def main(argv: list[str] | None = None) -> int:
         if m == "env":
             res = run_env_check(args.drive_root, args.model_id, args.modelopt_dir, args.expected_sku)
         elif m == "vllm":
-            res = run_vllm_check(args.model_id)
+            res = run_vllm_check(args.model_id, startup_timeout_s=args.vllm_startup_timeout)
         elif m == "taps":
             res = run_taps_check(args.model_id, args.reference_taps)
         elif m == "vram":

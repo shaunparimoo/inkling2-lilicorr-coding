@@ -6,8 +6,11 @@ set -euo pipefail
 
 EXP_ROOT="${EXP_ROOT:-/mnt/exp}"
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+VENV_DIR="${VENV_DIR:-/home/ubuntu/venv}"
+LOCAL_MODELOPT_DIR="${LOCAL_MODELOPT_DIR:-/home/ubuntu/Model-Optimizer}"
 CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_AND_PIECEWISE}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
+VLLM_STARTUP_TIMEOUT="${VLLM_STARTUP_TIMEOUT:-600}"
 
 export LILICORR_EXP_ROOT="${EXP_ROOT}"
 export LILICORR_LOCAL_WORK="${LILICORR_LOCAL_WORK:-/tmp/lilicorr_work}"
@@ -19,7 +22,7 @@ export HF_HUB_DISABLE_PROGRESS_BARS=1
 export PYTHONUNBUFFERED=1
 
 mkdir -p \
-  "${EXP_ROOT}"/{wheelhouse_cu128,hf_cache,data,traces,checkpoints,benchmarks,patches,audits,logs} \
+  "${EXP_ROOT}"/{hf_cache,data,traces,checkpoints,benchmarks,patches,audits,logs} \
   "${LILICORR_LOCAL_WORK}" \
   "${LILICORR_LOCAL_LOGS}"
 
@@ -30,34 +33,70 @@ fi
 cd "${REPO_DIR}"
 
 cmd="${1:-help}"
+if [[ "${cmd}" != "bootstrap" && "${cmd}" != "help" && -f "${VENV_DIR}/bin/activate" ]]; then
+  # shellcheck disable=SC1091
+  source "${VENV_DIR}/bin/activate"
+fi
+
 case "${cmd}" in
   bootstrap)
-    echo "=== Bootstrapping cu128 wheelhouse on ${EXP_ROOT}/wheelhouse_cu128 ==="
-    pip install -q uv
-    REQ_LOCK="${EXP_ROOT}/requirements.lock"
-    if [[ -z "$(ls -A "${EXP_ROOT}/wheelhouse_cu128" 2>/dev/null || true)" ]]; then
-      if [[ ! -f "${REQ_LOCK}" ]]; then
-        uv pip compile requirements.lock.in \
-          --extra-index-url https://download.pytorch.org/whl/cu128 \
-          -o "${REQ_LOCK}"
+    echo "=== Bootstrapping fast local-SSD venv at ${VENV_DIR} (never virtiofs /mnt/exp/venv) ==="
+    if command -v dpkg >/dev/null 2>&1; then
+      if ! dpkg -s python3.12-dev >/dev/null 2>&1; then
+        echo "Installing python3.12-dev (required for Triton Python.h compilation)..."
+        sudo apt-get update -qq && sudo apt-get install -y -qq python3.12-dev
       fi
-      uv pip download \
-        --dest "${EXP_ROOT}/wheelhouse_cu128" \
-        --extra-index-url https://download.pytorch.org/whl/cu128 \
-        -r "${REQ_LOCK}"
     fi
-    uv pip install --system --no-index \
-      --find-links "${EXP_ROOT}/wheelhouse_cu128" \
-      -r "${REQ_LOCK}"
-    python3 -c "import torch; print('GPU:', torch.cuda.get_device_name(0)); print('Archs:', sorted(torch.cuda.get_arch_list()))"
+
+    if ! command -v uv >/dev/null 2>&1; then
+      pip install -q uv
+    fi
+
+    if [[ ! -d "${VENV_DIR}" ]]; then
+      uv venv "${VENV_DIR}" --python python3.12
+    fi
+    # shellcheck disable=SC1091
+    source "${VENV_DIR}/bin/activate"
+
+    echo "=== Installing vLLM nightly (cu130) into ${VENV_DIR} ==="
+    uv pip install --python "${VENV_DIR}/bin/python" \
+      --prerelease=allow \
+      --extra-index-url https://wheels.vllm.ai/nightly/cu130 \
+      --extra-index-url https://wheels.vllm.ai/nightly \
+      --index-strategy unsafe-best-match \
+      "vllm>=0.34.0.dev0"
+
+    echo "=== Installing transformers>=5.24.0 + experiment dependencies ==="
+    uv pip install --python "${VENV_DIR}/bin/python" \
+      "transformers>=5.24.0" \
+      pyarrow datasets safetensors pyyaml huggingface_hub datasketch pytest accelerate sentencepiece protobuf tiktoken einops
+
+    if [[ -d "${EXP_ROOT}/Model-Optimizer" ]]; then
+      echo "=== Copying Model-Optimizer to fast local SSD ${LOCAL_MODELOPT_DIR} ==="
+      if [[ ! -d "${LOCAL_MODELOPT_DIR}" ]]; then
+        cp -a "${EXP_ROOT}/Model-Optimizer" "${LOCAL_MODELOPT_DIR}"
+      fi
+      uv pip install --python "${VENV_DIR}/bin/python" --no-build-isolation --no-deps -e "${LOCAL_MODELOPT_DIR}"
+    else
+      echo "WARNING: ${EXP_ROOT}/Model-Optimizer not found; skipping editable Model-Optimizer install."
+    fi
+
+    echo "=== Downloading precompiled FlashInfer kernels (vllm download-kernels) ==="
+    vllm download-kernels
+
+    python3 -c "import torch, vllm, transformers; print('GPU:', torch.cuda.get_device_name(0)); print('Archs:', sorted(torch.cuda.get_arch_list())); print('vLLM:', vllm.__version__, 'transformers:', transformers.__version__)"
     ;;
 
   gate0)
     echo "=== Running Gate 0 (G0.1-G0.5) on RTX PRO 6000 ==="
+    MODELOPT_PATH="${LOCAL_MODELOPT_DIR}"
+    [[ ! -d "${MODELOPT_PATH}" && -d "${EXP_ROOT}/Model-Optimizer" ]] && MODELOPT_PATH="${EXP_ROOT}/Model-Optimizer"
     for mode in env vllm taps vram resume; do
       echo "--- stage0_inspect.py --mode ${mode} ---"
       python3 src/stage0_inspect.py \
         --drive-root "${EXP_ROOT}" \
+        --modelopt-dir "${MODELOPT_PATH}" \
+        --vllm-startup-timeout "${VLLM_STARTUP_TIMEOUT}" \
         --mode "${mode}" \
         --expected-sku "RTX PRO 6000"
     done

@@ -27,8 +27,13 @@ paths:
 
 model:
   id: thinkingmachines/Inkling-2-Mini
-  # Verified live Stage 0: nested under config.text_config
+  # Verified live Stage 0: nested under config.text_config; HF model path is model.model.language_model
+  # NOTE (Gate 0 finding): checkpoint uses quant_method: "modelopt" (mixed NVFP4/MXFP8), which
+  # transformers 5.24.1 skips natively; vLLM loads native Blackwell NVFP4 in 7.91s at 17.6 GiB VRAM
+  # (Option C: vLLM NVFP4 teacher hidden-state extraction if HF teacher fails sanity check).
   architecture: Inkling2LoopForConditionalGeneration
+  quant_method: modelopt
+  hf_nvfp4_fallback: OPTION_C_VLLM_NVFP4_EXTRACTION
   hidden_size: 2304
   vocab_size: 201024
   unpadded_vocab_size: 200058
@@ -66,6 +71,7 @@ model:
 speculative:
   dflash_block_size: 8
   num_speculative_tokens: 7
+  dflash_mask_token_id: 200007        # Verified Gate 0 unused token <|unused_200007|> (< 200058)
   k_sweep: [3, 5, 7]
   concurrency_sweep: [1, 4, 8]
   runs:
@@ -100,12 +106,12 @@ vllm_server:
     enable_prefix_caching: true
     enable_chunked_prefill: true
     kv_cache_dtype: auto
-    # Verified in Gate G0.2: FULL_AND_PIECEWISE cuts 48-visit looped MoE launch overhead (~15-25%);
-    # fall back uniformly to PIECEWISE across Runs A/B/C only if G0.2 flags FULL_AND_PIECEWISE.
+    # Locked from live RTX PRO 6000 Gate 0 (G0.2): FULL_AND_PIECEWISE = 245.22 tok/s
+    # vs PIECEWISE = 154.82 tok/s (+58.4%) vs eager = 37.69 tok/s (tau = 3.196, 0 MiB teardown).
     compilation_config: '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
     disable_log_requests: true
     seed: 42
-  startup_timeout_s: 420
+  startup_timeout_s: 600
   teardown_max_vram_mib: 500
   teardown_grace_s: 15.0
 

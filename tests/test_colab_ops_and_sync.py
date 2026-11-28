@@ -161,10 +161,94 @@ def test_load_hf_token_drive_file_fallback(
         load_hf_token("TEST_HF_TOKEN_FALLBACK", drive_root=tmp_path)
 
 
-def test_assert_runtime_sku_cpu() -> None:
+def test_assert_runtime_sku_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    try:
+        import torch
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    except ImportError:
+        pass
     assert assert_runtime_sku("CPU") == "CPU"
     with pytest.raises(RuntimeError, match="WRONG RUNTIME SKU"):
         assert_runtime_sku("H100")
+
+
+def test_resolve_language_model_parts_inkling2_loop() -> None:
+    import types
+
+    from src.stage0_inspect import _drop_vision_tower, _resolve_language_model_parts
+
+    text_model = types.SimpleNamespace(
+        layers=[types.SimpleNamespace(idx=i) for i in range(24)],
+        norm=types.SimpleNamespace(name="Inkling2LoopRMSNorm"),
+    )
+    outer_model = types.SimpleNamespace(
+        language_model=text_model,
+        vision_tower=types.SimpleNamespace(name="vision_tower"),
+    )
+    lm_head_mock = types.SimpleNamespace(in_features=2304, out_features=200058)
+    mock_model = types.SimpleNamespace(
+        model=outer_model,
+        lm_head=lm_head_mock,
+        logit_softcap=types.SimpleNamespace(softcap=30.0),
+    )
+
+    lm, layers, norm, lm_head = _resolve_language_model_parts(mock_model)
+    assert lm is text_model
+    assert layers is text_model.layers
+    assert len(layers) == 24
+    assert norm is text_model.norm
+    assert lm_head is lm_head_mock
+    assert lm_head.out_features == 200058
+
+    dropped = _drop_vision_tower(mock_model)
+    assert "model.vision_tower" in dropped
+    assert not hasattr(mock_model.model, "vision_tower")
+
+    # Verify train_lilicorr resolver matches identical nesting when torch is real
+    try:
+        from src.train_lilicorr import _resolve_language_model_parts as train_resolve
+
+        t_lm, t_layers, t_norm, t_head = train_resolve(mock_model)
+        assert t_lm is text_model
+        assert t_layers is text_model.layers
+        assert t_norm is text_model.norm
+        assert t_head is lm_head_mock
+    except ImportError:
+        pass
+
+
+def test_numerics_unpadded_and_padded_vocab_logits() -> None:
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "isneginf"):
+        pytest.skip("real PyTorch not installed in local test environment")
+    import torch.nn as nn
+
+    from src.numerics import (
+        UNPADDED_VOCAB_SIZE,
+        VOCAB_SIZE,
+        apply_softcap_and_vocab_mask,
+        chunked_lm_head_softcap_kl,
+    )
+
+    # Unpadded HF lm_head (200,058 out_features)
+    logits_unpadded = torch.randn(2, UNPADDED_VOCAB_SIZE)
+    out_unpadded = apply_softcap_and_vocab_mask(logits_unpadded)
+    assert out_unpadded.shape == (2, UNPADDED_VOCAB_SIZE)
+    assert torch.isfinite(out_unpadded).all()
+
+    # Padded vocab (201,024 out_features)
+    logits_padded = torch.randn(2, VOCAB_SIZE)
+    out_padded = apply_softcap_and_vocab_mask(logits_padded)
+    assert out_padded.shape == (2, VOCAB_SIZE)
+    assert torch.isfinite(out_padded[:, :UNPADDED_VOCAB_SIZE]).all()
+    assert torch.isneginf(out_padded[:, UNPADDED_VOCAB_SIZE:]).all()
+
+    # chunked_lm_head_softcap_kl with unpadded 200,058 head
+    head = nn.Linear(8, UNPADDED_VOCAB_SIZE, bias=False)
+    h = torch.randn(4, 8, requires_grad=True)
+    kl = chunked_lm_head_softcap_kl(h, h.detach(), head, chunk_size=2)
+    assert kl.ndim == 0 and torch.isfinite(kl) and kl.item() == pytest.approx(0.0, abs=1e-5)
 
 
 def test_spot_preemption_monitor_handles_sigterm() -> None:
