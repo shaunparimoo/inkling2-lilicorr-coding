@@ -165,3 +165,17 @@ def test_assert_runtime_sku_cpu() -> None:
     assert assert_runtime_sku("CPU") == "CPU"
     with pytest.raises(RuntimeError, match="WRONG RUNTIME SKU"):
         assert_runtime_sku("H100")
+
+
+def test_spot_preemption_monitor_handles_sigterm() -> None:
+    import signal
+
+    mon = colab_ops.SpotPreemptionMonitor().install()
+    try:
+        assert mon.preempted is False
+        assert mon.received_signal is None
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert mon.preempted is True
+        assert mon.received_signal == signal.SIGTERM
+    finally:
+        mon.uninstall()

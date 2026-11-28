@@ -582,20 +582,41 @@ def run_vllm_check(model_id: str, port: int = 8000) -> dict[str, Any]:
             dspark_cfg,
         ],
     )
+    report["dspark_full_and_piecewise"] = _run_smoke_arm(
+        "dspark_full_and_piecewise",
+        [
+            "--compilation-config",
+            '{"cudagraph_mode": "FULL_AND_PIECEWISE"}',
+            "--speculative-config",
+            dspark_cfg,
+        ],
+    )
     report["dspark_eager"] = _run_smoke_arm(
         "dspark_eager",
         ["--enforce-eager", "--speculative-config", dspark_cfg],
     )
 
     dp = report["dspark_piecewise"]
+    dfp = report["dspark_full_and_piecewise"]
     de = report["dspark_eager"]
-    cudagraph_faster = (
-        dp.get("status") == "ok"
-        and de.get("status") == "ok"
-        and dp.get("aggregate_tps", 0.0) > de.get("aggregate_tps", 0.0)
+    full_ok = (
+        dfp.get("status") == "ok"
+        and dfp.get("tau", 0.0) > 2.0
+        and dfp.get("post_teardown_vram_mib", 999999) < 500
     )
-    tau_ok = dp.get("status") == "ok" and dp.get("tau", 0.0) > 2.0
-    teardown_ok = dp.get("post_teardown_vram_mib", 999999) < 500
+    best_cg = dfp if (full_ok and dfp.get("aggregate_tps", 0.0) >= dp.get("aggregate_tps", 0.0)) else dp
+    report["recommended_cudagraph_mode"] = (
+        "FULL_AND_PIECEWISE"
+        if (full_ok and dfp.get("aggregate_tps", 0.0) >= dp.get("aggregate_tps", 0.0))
+        else "PIECEWISE"
+    )
+    cudagraph_faster = (
+        best_cg.get("status") == "ok"
+        and de.get("status") == "ok"
+        and best_cg.get("aggregate_tps", 0.0) > de.get("aggregate_tps", 0.0)
+    )
+    tau_ok = best_cg.get("status") == "ok" and best_cg.get("tau", 0.0) > 2.0
+    teardown_ok = best_cg.get("post_teardown_vram_mib", 999999) < 500
     report["cudagraph_faster_than_eager"] = cudagraph_faster
     report["passed"] = bool(tau_ok and teardown_ok and report["ar_piecewise"].get("status") == "ok")
     report["serving_sku_recommendation"] = "G4_LOCKED" if report["passed"] else "H100_FALLBACK"

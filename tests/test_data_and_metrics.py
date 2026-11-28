@@ -417,3 +417,47 @@ def test_check_zero_padded_tokens() -> None:
     passed_bad, count_bad = check_zero_padded_tokens(bad_recs)
     assert passed_bad is False
     assert count_bad == 2
+
+
+def test_generate_traces_optimized_defaults() -> None:
+    from src.generate_traces import parse_args as parse_trace_args
+
+    args = parse_trace_args([])
+    assert args.max_num_seqs == 256
+    assert args.shard_size == 1000
+    assert args.cudagraph_mode == "FULL_AND_PIECEWISE"
+
+
+def test_length_bucket_batch_sampler_reduces_padding_and_covers_all_indices() -> None:
+    try:
+        from src.train_lilicorr import LengthBucketBatchSampler, unwrap_module
+    except ImportError:
+        pytest.skip("torch not installed in local test environment")
+
+    lengths = [256, 4096, 300, 3900, 280, 4000, 320, 3800] * 16  # 128 samples
+    sampler = LengthBucketBatchSampler(lengths=lengths, batch_size=4, mega_batch_mult=16, seed=42)
+    batches_ep0 = list(sampler)
+    flat = [i for b in batches_ep0 for i in b]
+    assert sorted(flat) == list(range(len(lengths)))
+    assert len(batches_ep0) == len(sampler) == 32
+
+    # Compute total padded tokens vs unbucketed sequential batches
+    bucketed_padded = sum(max(lengths[i] for i in b) * len(b) for b in batches_ep0)
+    unbucketed_padded = sum(
+        max(lengths[k : k + 4]) * 4 for k in range(0, len(lengths), 4)
+    )
+    assert bucketed_padded < unbucketed_padded * 0.75
+
+    # Epoch change deterministically changes batch order
+    sampler.set_epoch(1)
+    assert list(sampler) != batches_ep0
+
+    # unwrap_module returns _orig_mod when wrapped
+    class _Dummy:
+        pass
+
+    inner = _Dummy()
+    wrapper = _Dummy()
+    wrapper._orig_mod = inner  # type: ignore[attr-defined]
+    assert unwrap_module(wrapper) is inner  # type: ignore[arg-type]
+    assert unwrap_module(inner) is inner  # type: ignore[arg-type]

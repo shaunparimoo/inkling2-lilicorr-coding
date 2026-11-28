@@ -16,11 +16,47 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DRIVE_ROOT = Path("/content/drive/MyDrive/inkling2_lilicorr_exp")
-LOCAL_WORK = Path("/content/work")
-LOCAL_LOGS = Path("/content/logs")
+DRIVE_ROOT = Path(os.environ.get("LILICORR_EXP_ROOT", "/content/drive/MyDrive/inkling2_lilicorr_exp"))
+LOCAL_WORK = Path(os.environ.get("LILICORR_LOCAL_WORK", "/content/work"))
+LOCAL_LOGS = Path(os.environ.get("LILICORR_LOCAL_LOGS", "/content/logs"))
 
 _SHA256SUMS_NAME = "SHA256SUMS"
+
+
+class SpotPreemptionMonitor:
+    """Signal-safe preemption monitor for Nebius/cloud spot instances (SIGTERM/SIGINT).
+
+    Sets ``self.preempted = True`` upon receiving a termination signal so long-running
+    trace generation or training loops can flush their current shard/checkpoint cleanly
+    within the cloud provider's grace window.
+    """
+
+    def __init__(self) -> None:
+        self.preempted: bool = False
+        self.received_signal: int | None = None
+        self._prev_handlers: dict[int, Any] = {}
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        self.preempted = True
+        self.received_signal = signum
+
+    def install(self) -> "SpotPreemptionMonitor":
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                self._prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, self._handle_signal)
+            except (ValueError, OSError):
+                # Non-main thread or unsupported platform signal
+                pass
+        return self
+
+    def uninstall(self) -> None:
+        for sig, prev in self._prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        self._prev_handlers.clear()
 
 
 def assert_runtime_sku(expected_sku: str) -> str:

@@ -122,6 +122,7 @@ data:
 
 optimizer:
   type: adamw
+  fused: true
   lr: 4.0e-4                         # STAGE-0-VERIFY: confirm peak LR (3e-4 to 6e-4) in lilicorr.yaml
   betas: [0.9, 0.95]
   eps: 1.0e-8
@@ -134,30 +135,32 @@ optimizer:
 training:
   epochs: 2                          # Gate 2 primary target: 25K x 2 epochs (~391 optimizer steps)
   global_batch_size: 128             # Locked effective batch size = 128 across H100 and G4
+  length_bucketed_batches: true      # Mega-batch length sorting (~25-35% less teacher pad compute)
+  compile_drafter: true              # torch.compile(drafter, dynamic=True); teacher remains uncompiled
   # Primary Option A: H100 SXM5 (80 GB HBM3, sm_90)
   h100_profile:
     expected_sku: H100
     micro_batch_size: 2
     grad_accum: 64                   # 2 * 64 = 128
     max_vram_gb: 74.0                # Gate G0.4 / G4.2 hard ceiling (~6+ GB headroom)
-  # Fallback Option A: RTX PRO 6000 Blackwell (96 GB GDDR7, sm_120)
+  # Primary Single-SKU (Nebius / G4): RTX PRO 6000 Blackwell (96 GB GDDR7, sm_120)
   g4_fallback_profile:
     expected_sku: RTX PRO 6000
     micro_batch_size: 4
     grad_accum: 32                   # 4 * 32 = 128
     max_vram_gb: 80.0                # Gate G0.4 ceiling (85 GB hard OOM trigger)
-  # Default active settings (overridable by CLI flags)
-  micro_batch_size: 2
-  grad_accum: 64
+  # Default active settings: RTX PRO 6000 single-SKU (overridable by CLI flags)
+  micro_batch_size: 4
+  grad_accum: 32
   heartbeat_every_steps: 10
   log_every_steps: 5
-  soft_stop_hours: 20.0              # 4h safety margin before Colab Pro+ 24h hard kill
+  soft_stop_hours: 20.0              # 4h safety margin before 24h hard cap
 
 checkpointing:
   draft_only: true                   # CRITICAL: exclude frozen target weights from checkpoints!
-  limit: 2                           # Keep only 2 newest checkpoints in Drive & local NVMe
-  every_steps: 100                   # 100 steps for 25K runs (~2 ckpts/ep); set 250 for 100K runs
-  every_steps_100k: 250
+  limit: 2                           # Keep only 2 newest checkpoints in persistent storage & local NVMe
+  every_steps: 50                    # Spot-friendly 50-step cadence (~30-45 min/ckpt on RTX PRO 6000)
+  every_steps_100k: 150
   max_checkpoint_bytes: 10737418240  # Hard < 10 GB guard (prevents accidental 26-59 GB target save)
   local_dir: /content/work/checkpoints
   drive_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/checkpoints

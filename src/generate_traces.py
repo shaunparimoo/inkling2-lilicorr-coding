@@ -33,6 +33,7 @@ from src.colab_ops import (
     LOCAL_LOGS,
     LOCAL_WORK,
     SoftStopWatchdog,
+    SpotPreemptionMonitor,
     atomic_sync_file_to_drive,
     configure_arch_caches,
     write_heartbeat,
@@ -327,11 +328,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT, help="Persistent Drive root.")
     parser.add_argument("--prompts-path", type=Path, default=None, help="Path to coding_prompts_100k.jsonl.")
     parser.add_argument("--max-prompts", type=int, default=25_000, help="Total prompts to process.")
-    parser.add_argument("--shard-size", type=int, default=2500, help="Prompts per Parquet+zstd shard.")
+    parser.add_argument("--shard-size", type=int, default=1000, help="Prompts per Parquet+zstd shard (spot-friendly).")
     parser.add_argument("--max-tokens", type=int, default=6144, help="Max new tokens per assistant turn.")
     parser.add_argument("--max-model-len", type=int, default=8192, help="vLLM max_model_len.")
-    parser.add_argument("--max-num-seqs", type=int, default=128, help="vLLM Pure-AR batch size.")
+    parser.add_argument("--max-num-seqs", type=int, default=256, help="vLLM Pure-AR max concurrent sequences.")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory util.")
+    parser.add_argument(
+        "--cudagraph-mode",
+        type=str,
+        default="FULL_AND_PIECEWISE",
+        help="vLLM V1 cudagraph_mode (FULL_AND_PIECEWISE or PIECEWISE).",
+    )
     parser.add_argument("--reasoning-effort", type=str, default="high", help="Locked Inkling reasoning_effort.")
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed.")
@@ -354,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s0_meta = _load_stage0_token_metadata(stage0_report_path)
     watchdog = SoftStopWatchdog(max_hours=args.max_hours)
+    preemption = SpotPreemptionMonitor().install()
 
     # Auto-resume from verified shards in Drive
     completed_shards, processed_ids, next_shard_idx = find_completed_shards(drive_traces_dir)
@@ -374,16 +382,27 @@ def main(argv: list[str] | None = None) -> int:
     from vllm import LLM, SamplingParams
 
     # Pure AR offline vLLM (NO speculative_config / NO DSpark; vision tower disabled)
-    llm = LLM(
-        model=args.model_id,
-        max_model_len=args.max_model_len,
-        max_num_seqs=args.max_num_seqs,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        enable_prefix_caching=True,
-        limit_mm_per_prompt={"image": 0},
-        trust_remote_code=True,
-        seed=args.seed,
-    )
+    llm_kwargs: dict[str, Any] = {
+        "model": args.model_id,
+        "max_model_len": args.max_model_len,
+        "max_num_seqs": args.max_num_seqs,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "enable_prefix_caching": True,
+        "limit_mm_per_prompt": {"image": 0},
+        "trust_remote_code": True,
+        "seed": args.seed,
+        "compilation_config": {"cudagraph_mode": args.cudagraph_mode},
+    }
+    try:
+        llm = LLM(**llm_kwargs)
+    except (TypeError, ValueError) as exc:
+        print(
+            f"[generate_traces] Warning: compilation_config={args.cudagraph_mode} rejected ({exc}); "
+            "falling back to default vLLM compilation_config.",
+            flush=True,
+        )
+        llm_kwargs.pop("compilation_config", None)
+        llm = LLM(**llm_kwargs)
     tokenizer = llm.get_tokenizer()
 
     sampling_params = SamplingParams(
@@ -404,17 +423,21 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.monotonic()
     last_sync_utc: str | None = None
 
-    batch_size = min(args.max_num_seqs, 250)
+    # Feed full shard chunks into vLLM continuous batching to eliminate straggler tail stalls
+    # and keep multi-turn sub-batches saturated across the entire shard.
+    chunk_size = max(args.max_num_seqs, args.shard_size)
     idx = 0
     stopped_early = False
 
-    while idx < len(pending_prompts):
-        if watchdog.should_stop():
-            print(f"[generate_traces] SoftStopWatchdog reached {watchdog.elapsed_hours():.2f}h; flushing & exiting cleanly.", flush=True)
+    try:
+      while idx < len(pending_prompts):
+        if watchdog.should_stop() or preemption.preempted:
+            reason_str = f"SIGTERM({preemption.received_signal})" if preemption.preempted else f"SoftStopWatchdog({watchdog.elapsed_hours():.2f}h)"
+            print(f"[generate_traces] Stop triggered by {reason_str}; flushing & exiting cleanly.", flush=True)
             stopped_early = True
             break
 
-        batch = pending_prompts[idx : idx + batch_size]
+        batch = pending_prompts[idx : idx + chunk_size]
         idx += len(batch)
 
         # Separate single-turn (batched in one pass) vs multi-turn (turn-by-turn on-policy)
@@ -561,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
             shard_buffer.clear()
             shard_prompt_count = 0
 
-        # Atomic heartbeat every ~250 prompts
+        # Atomic heartbeat per shard chunk
         elapsed_s = max(1e-6, time.monotonic() - t_start)
         tok_s = total_gen_tokens / elapsed_s
         prog = min(100.0, 100.0 * total_done_prompts / max(1, total_target))
@@ -579,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
                 "last_drive_sync_utc": last_sync_utc,
             },
         )
+    finally:
+        preemption.uninstall()
 
     # Flush any remaining buffered rows
     if shard_buffer:
