@@ -145,12 +145,13 @@ case "${cmd}" in
     MAX_PROMPTS="${cmd#traces-}"
     MAX_PROMPTS="${MAX_PROMPTS/k/000}"
     [[ "${cmd}" == "traces-71k" ]] && MAX_PROMPTS=71024
-    echo "=== Generating ${MAX_PROMPTS} Pure-AR traces (max_num_seqs=256, shard=1000, ${CUDAGRAPH_MODE}) ==="
+    SHARD_SIZE="${SHARD_SIZE:-256}"
+    echo "=== Generating ${MAX_PROMPTS} Pure-AR traces (max_num_seqs=256, shard=${SHARD_SIZE}, ${CUDAGRAPH_MODE}) ==="
     python3 src/generate_traces.py \
       --drive-root "${EXP_ROOT}" \
       --prompts-path "${EXP_ROOT}/data/coding_prompts_100k.jsonl" \
       --max-prompts "${MAX_PROMPTS}" \
-      --shard-size 1000 \
+      --shard-size "${SHARD_SIZE}" \
       --max-num-seqs 256 \
       --cudagraph-mode "${CUDAGRAPH_MODE}" \
       --reasoning-effort "${REASONING_EFFORT}" \

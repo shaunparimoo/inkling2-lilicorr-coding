@@ -336,7 +336,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT, help="Persistent Drive root.")
     parser.add_argument("--prompts-path", type=Path, default=None, help="Path to coding_prompts_100k.jsonl.")
     parser.add_argument("--max-prompts", type=int, default=25_000, help="Total prompts to process.")
-    parser.add_argument("--shard-size", type=int, default=1000, help="Prompts per Parquet+zstd shard (spot-friendly).")
+    parser.add_argument("--shard-size", type=int, default=256, help="Prompts per Parquet+zstd shard (spot-friendly).")
     parser.add_argument("--max-tokens", type=int, default=6144, help="Max new tokens per assistant turn.")
     parser.add_argument("--max-model-len", type=int, default=8192, help="vLLM max_model_len.")
     parser.add_argument("--max-num-seqs", type=int, default=256, help="vLLM Pure-AR max concurrent sequences.")
@@ -431,11 +431,42 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.monotonic()
     last_sync_utc: str | None = None
 
-    # Feed full shard chunks into vLLM continuous batching to eliminate straggler tail stalls
-    # and keep multi-turn sub-batches saturated across the entire shard.
-    chunk_size = max(args.max_num_seqs, args.shard_size)
+    # Keep each vLLM batch <= shard_size (default 256 == max_num_seqs) and flush atomically
+    # after single_turn and again after multi_turn so spot preemption loses at most ~1-2 min.
+    chunk_size = max(1, min(args.max_num_seqs, args.shard_size)) if args.shard_size < args.max_num_seqs else args.shard_size
     idx = 0
     stopped_early = False
+
+    def _persist_resume_state(stopped_flag: bool) -> None:
+        state = {
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
+            "stopped_by_watchdog": stopped_flag,
+            "next_shard_idx": next_shard_idx,
+            "prompts_done": total_done_prompts,
+            "prompts_target": total_target,
+            "reasoning_effort": args.reasoning_effort,
+            "last_drive_sync_utc": last_sync_utc,
+        }
+        local_resume = local_traces_dir / "RESUME_STATE.json"
+        local_resume.parent.mkdir(parents=True, exist_ok=True)
+        local_resume.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        atomic_sync_file_to_drive(local_resume, drive_traces_dir / "RESUME_STATE.json")
+
+    def _flush_buffer_now(tag: str) -> None:
+        nonlocal next_shard_idx, last_sync_utc, shard_prompt_count
+        if not shard_buffer:
+            return
+        _flush_parquet_shard(shard_buffer, next_shard_idx, local_traces_dir, drive_traces_dir)
+        last_sync_utc = datetime.now(timezone.utc).isoformat()
+        print(
+            f"[generate_traces] Synced shard_{next_shard_idx:04d}.parquet "
+            f"({len(shard_buffer)} rows, {tag}) -> {drive_traces_dir}",
+            flush=True,
+        )
+        next_shard_idx += 1
+        shard_buffer.clear()
+        shard_prompt_count = 0
+        _persist_resume_state(stopped_flag=stopped_early)
 
     try:
       while idx < len(pending_prompts):
@@ -503,6 +534,17 @@ def main(argv: list[str] | None = None) -> int:
                         }
                     )
 
+            total_done_prompts += len(single_turn)
+            shard_prompt_count += len(single_turn)
+            # Flush immediately after single-turn sub-batch (atomic Parquet + RESUME_STATE.json)
+            _flush_buffer_now("single_turn")
+
+        if watchdog.should_stop() or preemption.preempted:
+            reason_str = f"SIGTERM({preemption.received_signal})" if preemption.preempted else f"SoftStopWatchdog({watchdog.elapsed_hours():.2f}h)"
+            print(f"[generate_traces] Stop triggered after single_turn by {reason_str}; exiting cleanly.", flush=True)
+            stopped_early = True
+            break
+
         # --- Multi-turn batch (turn-by-turn conditioned on on-policy prior assistant turns) ---
         if multi_turn:
             active: list[dict[str, Any]] = [
@@ -515,6 +557,9 @@ def main(argv: list[str] | None = None) -> int:
             ]
             max_t = max(len(a["user_turns"]) for a in active)
             for turn_idx in range(max_t):
+                if watchdog.should_stop() or preemption.preempted:
+                    stopped_early = True
+                    break
                 turn_active = [a for a in active if turn_idx < len(a["user_turns"])]
                 if not turn_active:
                     break
@@ -580,17 +625,10 @@ def main(argv: list[str] | None = None) -> int:
                     next_active.append(state)
                 active = next_active
 
-        shard_prompt_count += len(batch)
-        total_done_prompts += len(batch)
-
-        # Flush Parquet+zstd shard every `args.shard_size` prompts
-        if shard_prompt_count >= args.shard_size and shard_buffer:
-            _flush_parquet_shard(shard_buffer, next_shard_idx, local_traces_dir, drive_traces_dir)
-            last_sync_utc = datetime.now(timezone.utc).isoformat()
-            print(f"[generate_traces] Synced shard_{next_shard_idx:04d}.parquet ({len(shard_buffer)} rows)", flush=True)
-            next_shard_idx += 1
-            shard_buffer.clear()
-            shard_prompt_count = 0
+            total_done_prompts += len(multi_turn)
+            shard_prompt_count += len(multi_turn)
+            # Flush immediately after multi-turn sub-batch (atomic Parquet + RESUME_STATE.json)
+            _flush_buffer_now("multi_turn")
 
         # Atomic heartbeat per shard chunk
         elapsed_s = max(1e-6, time.monotonic() - t_start)
@@ -613,27 +651,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         preemption.uninstall()
 
-    # Flush any remaining buffered rows
-    if shard_buffer:
-        _flush_parquet_shard(shard_buffer, next_shard_idx, local_traces_dir, drive_traces_dir)
-        last_sync_utc = datetime.now(timezone.utc).isoformat()
-        print(f"[generate_traces] Synced final shard_{next_shard_idx:04d}.parquet ({len(shard_buffer)} rows)", flush=True)
-        next_shard_idx += 1
-
-    # Write RESUME_STATE.json on watchdog soft-stop or completion
-    resume_state = {
-        "updated_utc": datetime.now(timezone.utc).isoformat(),
-        "stopped_by_watchdog": stopped_early,
-        "next_shard_idx": next_shard_idx,
-        "prompts_done": total_done_prompts,
-        "prompts_target": total_target,
-        "reasoning_effort": args.reasoning_effort,
-        "last_drive_sync_utc": last_sync_utc,
-    }
-    local_resume = local_traces_dir / "RESUME_STATE.json"
-    local_resume.parent.mkdir(parents=True, exist_ok=True)
-    local_resume.write_text(json.dumps(resume_state, indent=2), encoding="utf-8")
-    atomic_sync_file_to_drive(local_resume, drive_traces_dir / "RESUME_STATE.json")
+    # Flush any remaining buffered rows & final RESUME_STATE.json
+    _flush_buffer_now("final")
+    _persist_resume_state(stopped_flag=stopped_early)
 
     # Emit diagnostics JSON (mandatory for Gate G3.1 --pilot)
     diagnostics = summarize_pilot_diagnostics(all_diagnostics, drop_reasons, args.reasoning_effort)

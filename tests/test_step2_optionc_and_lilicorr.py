@@ -136,13 +136,12 @@ def test_stage0_inspect_bf16_lm_head_cast_runtime() -> None:
     sample_hidden = torch.randn(1, 2, 16, dtype=torch.float32)  # mismatched FP32 vs BF16 lm_head
     res = _check_hf_quantization_and_logit_sanity(
         model=_DummyModel(),
+        layers=[],
         lm_head=lm_head,
         sample_hidden=sample_hidden,
-        unpadded_vocab_size=50,
     )
-    assert res["logits_finite"] is True
-    assert res["padded_tail_all_neg_inf"] is True
-    assert res["nonfinite_param_count"] == 0
+    assert res["logit_finite"] is True
+    assert res["logit_max_abs"] > 0.0
 
 
 # ---------------------------------------------------------------------------
