@@ -424,7 +424,7 @@ def test_generate_traces_optimized_defaults() -> None:
 
     args = parse_trace_args([])
     assert args.max_num_seqs == 256
-    assert args.shard_size == 1000
+    assert args.shard_size == 256
     assert args.cudagraph_mode == "FULL_AND_PIECEWISE"
 
 
