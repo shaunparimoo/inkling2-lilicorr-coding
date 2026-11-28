@@ -136,7 +136,7 @@ def test_stage0_inspect_bf16_lm_head_cast_runtime() -> None:
     sample_hidden = torch.randn(1, 2, 16, dtype=torch.float32)  # mismatched FP32 vs BF16 lm_head
     res = _check_hf_quantization_and_logit_sanity(
         model=_DummyModel(),
-        layers=[],
+        layers=nn.ModuleList([nn.Linear(16, 16, bias=False).to(dtype=torch.bfloat16)]),
         lm_head=lm_head,
         sample_hidden=sample_hidden,
     )

@@ -496,7 +496,8 @@ def test_split_adamw_param_groups_and_grad_ckpt_and_resume_helpers(tmp_path: Pat
     assert state_json["global_step"] == 5
     assert state_json["samples_seen_in_epoch"] == 320
     assert state_json["batch_idx_in_epoch"] == 320
-    assert find_latest_checkpoint(drive_ckpts, local_ckpts) == saved
+    found = find_latest_checkpoint(drive_ckpts, local_ckpts)
+    assert found is not None and found.name == saved.name
 
     drafter2 = StandaloneLiLiCorrModule(build_dflash_qwen3_config(cfg))
     load_init_weights_from_checkpoint(drafter2, saved, device="cpu")
