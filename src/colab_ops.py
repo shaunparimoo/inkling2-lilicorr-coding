@@ -85,9 +85,17 @@ def assert_runtime_sku(expected_sku: str) -> str:
 def configure_arch_caches(work_root: Path = LOCAL_WORK) -> dict[str, str]:
     """Configure GPU-architecture-isolated kernel caches and non-flooding env vars.
 
-    Isolates Triton, TorchInductor, vLLM, and FlashInfer caches under
-    ``<work_root>/cache_<gpu_arch>/`` to prevent cross-architecture binary poisoning
-    when switching between ``sm_90`` (H100) and ``sm_120`` (RTX PRO 6000 G4).
+    Cache root preference order:
+      1. ``LILICORR_CACHE_ROOT`` env var (if set and non-empty). Appends
+         ``lilicorr_<gpu_arch>`` unless the path already ends with ``<gpu_arch>``.
+      2. Persistent local boot NVMe cache ``/home/ubuntu/.cache/lilicorr_<gpu_arch>``
+         when ``/home/ubuntu`` exists and is writable (survives Nebius VM stop/start
+         and avoids cold Triton/FlashInfer JIT rebuilds).
+      3. Fallback ``<work_root>/cache_<gpu_arch>/``.
+
+    Isolates Triton, TorchInductor, vLLM, and FlashInfer caches per GPU architecture
+    to prevent cross-architecture binary poisoning when switching between ``sm_90``
+    (H100) and ``sm_120`` (RTX PRO 6000 G4).
     """
     work_root = Path(work_root)
     gpu_arch = "cpu"
@@ -100,7 +108,24 @@ def configure_arch_caches(work_root: Path = LOCAL_WORK) -> dict[str, str]:
     except ImportError:
         gpu_arch = "cpu"
 
-    cache_base = work_root / f"cache_{gpu_arch}"
+    cache_base: Path | None = None
+    env_cache_root = os.environ.get("LILICORR_CACHE_ROOT", "").strip()
+    if env_cache_root:
+        override = Path(env_cache_root)
+        cache_base = override if override.name.endswith(gpu_arch) else (override / f"lilicorr_{gpu_arch}")
+    else:
+        ubuntu_home = Path("/home/ubuntu")
+        if ubuntu_home.is_dir() and os.access(str(ubuntu_home), os.W_OK | os.X_OK):
+            candidate = ubuntu_home / ".cache" / f"lilicorr_{gpu_arch}"
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                cache_base = candidate
+            except OSError:
+                cache_base = None
+
+    if cache_base is None:
+        cache_base = work_root / f"cache_{gpu_arch}"
+
     triton_dir = cache_base / "triton"
     inductor_dir = cache_base / "inductor"
     vllm_dir = cache_base / "vllm"

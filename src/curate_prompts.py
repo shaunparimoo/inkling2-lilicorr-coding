@@ -574,14 +574,14 @@ def _load_livecodebench_release_v6(hf_token: str | None) -> list[dict[str, Any]]
 
 def _load_eval_contamination_corpus(hf_token: str | None, dry_run: bool = False) -> tuple[list[str], list[str], dict[str, int]]:
     """Load HumanEval+, MBPP+, and LiveCodeBench release_v6 texts for hard decontamination."""
-    from datasets import load_dataset
-
     eval_texts: list[str] = []
     markers: list[str] = []
     counts: dict[str, int] = {}
 
     if dry_run:
         return eval_texts, markers, {"dry_run": 0}
+
+    from datasets import load_dataset
 
     # HumanEval+
     he = load_dataset("evalplus/humanevalplus", split="test", token=hf_token)

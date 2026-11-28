@@ -423,8 +423,17 @@ def test_generate_traces_optimized_defaults() -> None:
     from src.generate_traces import parse_args as parse_trace_args
 
     args = parse_trace_args([])
-    assert args.max_num_seqs == 256
+    assert args.max_num_seqs == 128
+    assert args.max_tokens == 12288
+    assert args.max_model_len == 16384
+    assert args.max_num_batched_tokens == 2048
     assert args.shard_size == 256
+    assert args.gpu_memory_utilization is None
+    assert args.kv_cache_dtype == "auto"
+    assert args.reasoning_effort == "high"
+    assert args.temperature == pytest.approx(1.0)
+    assert args.top_p == pytest.approx(0.95)
+    assert args.use_dspark is False
     assert args.cudagraph_mode == "FULL_AND_PIECEWISE"
 
 

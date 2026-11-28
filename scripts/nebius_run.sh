@@ -15,6 +15,15 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 VLLM_STARTUP_TIMEOUT="${VLLM_STARTUP_TIMEOUT:-600}"
 TEACHER_MODE="${TEACHER_MODE:-vllm_inline}"
 
+# Default PROMPTS_PATH: prefer stratified 90/10 mix if present, else fallback to coding_prompts_100k.jsonl
+if [[ -z "${PROMPTS_PATH:-}" ]]; then
+  if [[ -f "${EXP_ROOT}/data/coding_prompts_90_10.jsonl" ]]; then
+    PROMPTS_PATH="${EXP_ROOT}/data/coding_prompts_90_10.jsonl"
+  else
+    PROMPTS_PATH="${EXP_ROOT}/data/coding_prompts_100k.jsonl"
+  fi
+fi
+
 export LILICORR_EXP_ROOT="${EXP_ROOT}"
 export LILICORR_LOCAL_WORK="${LILICORR_LOCAL_WORK:-/tmp/lilicorr_work}"
 export LILICORR_LOCAL_LOGS="${LILICORR_LOCAL_LOGS:-/tmp/lilicorr_logs}"
@@ -119,6 +128,276 @@ case "${cmd}" in
     done
     ;;
 
+  mix-90-10)
+    MIX_OUT="${EXP_ROOT}/data/coding_prompts_90_10.jsonl"
+    if [[ -f "${MIX_OUT}" && $# -eq 0 ]]; then
+      echo "=== Stratified 90/10 prompt mix already exists at ${MIX_OUT}; skipping ==="
+    else
+      echo "=== Building stratified 90% coding / 10% general (chat+math) prompt mix ==="
+      python3 src/mix_general_prompts.py \
+        --drive-root "${EXP_ROOT}" \
+        "$@"
+    fi
+    ;;
+
+  gate05)
+    echo "=== Running Gate 0.5 Pre-flight (~20 min): 90/10 Mix + AR vs DSpark A/B + 500-Prompt Pilot + 10-Step Train Dry-Run ==="
+
+    # 1. Ensure coding_prompts_90_10.jsonl exists
+    MIX_OUT="${EXP_ROOT}/data/coding_prompts_90_10.jsonl"
+    if [[ ! -f "${MIX_OUT}" ]]; then
+      echo "--- [Gate 0.5 Step 1/4] Building 90/10 prompt mix ---"
+      python3 src/mix_general_prompts.py --drive-root "${EXP_ROOT}"
+    else
+      echo "--- [Gate 0.5 Step 1/4] Found existing ${MIX_OUT} ---"
+    fi
+    PROMPTS_PATH="${MIX_OUT}"
+
+    # 2. 200-prompt Pure-AR vs lossless DSpark speed A/B at high@12288, max_model_len=16384, max_num_batched_tokens=2048
+    echo "--- [Gate 0.5 Step 2/4] 200-prompt Pure-AR vs lossless DSpark speed A/B ---"
+    rm -rf \
+      "${EXP_ROOT}/traces_gate05_ar" "${LILICORR_LOCAL_WORK}/traces_gate05_ar" \
+      "${EXP_ROOT}/traces_gate05_dspark" "${LILICORR_LOCAL_WORK}/traces_gate05_dspark"
+
+    python3 src/generate_traces.py \
+      --drive-root "${EXP_ROOT}" \
+      --prompts-path "${PROMPTS_PATH}" \
+      --max-prompts 200 \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --max-num-seqs 128 \
+      --shard-size 256 \
+      --temperature 1.0 \
+      --top-p 0.95 \
+      --kv-cache-dtype auto \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --traces-subdir traces_gate05_ar \
+      --diagnostics-path "${EXP_ROOT}/audits/gate05_ab_ar.json"
+
+    python3 src/generate_traces.py \
+      --drive-root "${EXP_ROOT}" \
+      --prompts-path "${PROMPTS_PATH}" \
+      --max-prompts 200 \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --max-num-seqs 128 \
+      --shard-size 256 \
+      --temperature 1.0 \
+      --top-p 0.95 \
+      --kv-cache-dtype auto \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --use-dspark \
+      --traces-subdir traces_gate05_dspark \
+      --diagnostics-path "${EXP_ROOT}/audits/gate05_ab_dspark.json"
+
+    AB_WINNER="$(python3 - "${EXP_ROOT}/audits/gate05_ab_ar.json" "${EXP_ROOT}/audits/gate05_ab_dspark.json" "${EXP_ROOT}/audits/gate05_speed_ab.json" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ar_path, dsp_path, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+ar = json.loads(ar_path.read_text(encoding="utf-8"))
+dsp = json.loads(dsp_path.read_text(encoding="utf-8"))
+ar_tps = float(ar.get("net_tok_per_sec", 0.0))
+dsp_tps = float(dsp.get("net_tok_per_sec", 0.0))
+speedup = round(dsp_tps / ar_tps, 4) if ar_tps > 0 else 0.0
+winner = "dspark" if dsp_tps > ar_tps else "pure_ar"
+summary = {
+    "gate": "Gate0.5_Speed_AB",
+    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    "prompts": 200,
+    "config": {
+        "reasoning_effort": "high",
+        "max_tokens": 12288,
+        "max_model_len": 16384,
+        "max_num_batched_tokens": 2048,
+        "max_num_seqs": 128,
+        "kv_cache_dtype": "auto",
+        "temperature": 1.0,
+        "top_p": 0.95,
+    },
+    "pure_ar": {
+        "net_tok_per_sec": ar_tps,
+        "elapsed_s": ar.get("elapsed_s"),
+        "total_gen_tokens": ar.get("total_gen_tokens"),
+        "eos_rate": ar.get("eos_rate"),
+    },
+    "lossless_dspark": {
+        "net_tok_per_sec": dsp_tps,
+        "elapsed_s": dsp.get("elapsed_s"),
+        "total_gen_tokens": dsp.get("total_gen_tokens"),
+        "eos_rate": dsp.get("eos_rate"),
+    },
+    "speedup_dspark_vs_ar": speedup,
+    "winner": winner,
+}
+out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+print(f"[gate05] Speed A/B: Pure-AR={ar_tps:.1f} tok/s vs DSpark={dsp_tps:.1f} tok/s (speedup={speedup:.2f}x) -> winner={winner}", file=sys.stderr)
+print(winner)
+PY
+)"
+    WINNER_ARGS=()
+    if [[ "${AB_WINNER}" == "dspark" ]]; then
+      WINNER_ARGS+=(--use-dspark)
+    fi
+    # Clean up temporary 200-prompt A/B shards now that gate05_speed_ab.json is persisted
+    rm -rf \
+      "${EXP_ROOT}/traces_gate05_ar" "${LILICORR_LOCAL_WORK}/traces_gate05_ar" \
+      "${EXP_ROOT}/traces_gate05_dspark" "${LILICORR_LOCAL_WORK}/traces_gate05_dspark"
+
+    # 3. 500-prompt high@12288 diagnostic pilot (using winning engine) -> stage3_pilot_diagnostics.json
+    echo "--- [Gate 0.5 Step 3/4] 500-prompt high@12288 diagnostic pilot (engine=${AB_WINNER}) ---"
+    rm -rf "${EXP_ROOT}/traces_pilot" "${LILICORR_LOCAL_WORK}/traces_pilot"
+    python3 src/generate_traces.py \
+      --drive-root "${EXP_ROOT}" \
+      --prompts-path "${PROMPTS_PATH}" \
+      --max-prompts 500 \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --max-num-seqs 128 \
+      --shard-size 256 \
+      --temperature 1.0 \
+      --top-p 0.95 \
+      --kv-cache-dtype auto \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --pilot \
+      "${WINNER_ARGS[@]}"
+
+    # 4. 10-step train_lilicorr.py dry-run (5 steps -> save -> resume 5 more steps) on the 500 pilot traces
+    echo "--- [Gate 0.5 Step 4/4] 10-step train_lilicorr.py dry-run + mid-epoch --resume check ---"
+    DRYRUN_ROOT="${LILICORR_LOCAL_WORK}/gate05_train_dryrun"
+    rm -rf "${DRYRUN_ROOT}"
+    mkdir -p "${DRYRUN_ROOT}/checkpoints" "${DRYRUN_ROOT}/audits" "${DRYRUN_ROOT}/work"
+
+    PHASE1_LOG="${DRYRUN_ROOT}/phase1_step5.log"
+    PHASE2_LOG="${DRYRUN_ROOT}/phase2_step10.log"
+
+    LILICORR_LOCAL_WORK="${DRYRUN_ROOT}/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRYRUN_ROOT}" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${EXP_ROOT}/traces_pilot" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --max-prompts 500 \
+      --epochs 3 \
+      --max-seq-len 8192 \
+      --num-anchors 512 \
+      --micro-batch-size 1 \
+      --grad-accum 64 \
+      --ckpt-every 5 \
+      --dry-run-steps 5 \
+      2>&1 | tee "${PHASE1_LOG}"
+
+    LILICORR_LOCAL_WORK="${DRYRUN_ROOT}/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRYRUN_ROOT}" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${EXP_ROOT}/traces_pilot" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --max-prompts 500 \
+      --epochs 3 \
+      --max-seq-len 8192 \
+      --num-anchors 512 \
+      --micro-batch-size 1 \
+      --grad-accum 64 \
+      --ckpt-every 5 \
+      --dry-run-steps 10 \
+      --resume \
+      2>&1 | tee "${PHASE2_LOG}"
+
+    python3 - "${DRYRUN_ROOT}" "${PHASE1_LOG}" "${PHASE2_LOG}" "${EXP_ROOT}/audits/gate05_train_dryrun.json" <<'PY'
+import json, math, sys
+from pathlib import Path
+import torch
+
+dryrun_root = Path(sys.argv[1])
+p1_log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="ignore")
+p2_log = Path(sys.argv[3]).read_text(encoding="utf-8", errors="ignore")
+out_path = Path(sys.argv[4])
+
+def _extract_last_json(text: str) -> dict:
+    # Find the last JSON object containing '"gate": "G4.2"' using raw_decode (handles nested dicts)
+    decoder = json.JSONDecoder()
+    search_end = len(text)
+    while True:
+        idx = text.rfind('"gate"', 0, search_end)
+        if idx == -1:
+            raise RuntimeError("Could not locate Gate G4.2 JSON report in train_lilicorr.py output.")
+        start = text.rfind("{", 0, idx)
+        if start == -1:
+            raise RuntimeError("Malformed JSON around 'gate' in train_lilicorr.py output.")
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict) and obj.get("gate") == "G4.2":
+                return obj
+        except json.JSONDecodeError:
+            pass
+        search_end = idx
+
+r1 = _extract_last_json(p1_log)
+r2 = _extract_last_json(p2_log)
+
+vram1 = float(r1.get("peak_vram_gb", 0.0))
+vram2 = float(r2.get("peak_vram_gb", 0.0))
+max_vram = max(vram1, vram2)
+if max_vram >= 55.0:
+    raise RuntimeError(f"Gate 0.5 FAILED: peak VRAM {max_vram:.2f} GiB >= 55.0 GiB limit")
+
+for label, rep in (("phase1", r1), ("phase2", r2)):
+    for key in ("first_5_avg_loss", "last_5_avg_loss"):
+        val = float(rep.get(key, float("nan")))
+        if not math.isfinite(val):
+            raise RuntimeError(f"Gate 0.5 FAILED: non-finite {label}.{key}={val}")
+
+ckpt_dir = dryrun_root / "checkpoints"
+step_dirs = sorted(ckpt_dir.glob("step-*"))
+states = {}
+for sd in step_dirs:
+    json_path = sd / "trainer_state.json"
+    pt_path = sd / "trainer_state.pt"
+    if json_path.exists():
+        st = json.loads(json_path.read_text(encoding="utf-8"))
+    elif pt_path.exists():
+        st = torch.load(pt_path, map_location="cpu", weights_only=False)
+    else:
+        continue
+    states[sd.name] = {
+        "global_step": int(st.get("global_step", 0)),
+        "samples_seen": int(st.get("samples_seen", 0)),
+        "epoch": int(st.get("epoch", 0)),
+        "batch_idx_in_epoch": int(st.get("batch_idx_in_epoch", 0)),
+        "samples_seen_in_epoch": int(st.get("samples_seen_in_epoch", 0)),
+    }
+
+ordered = sorted(states.values(), key=lambda x: x["global_step"])
+if len(ordered) < 2:
+    raise RuntimeError(f"Gate 0.5 FAILED: expected >=2 checkpoints (step-00005 & step-00010), found {states}")
+
+s5, s10 = ordered[0], ordered[-1]
+if not (s10["global_step"] > s5["global_step"] and s10["samples_seen"] > s5["samples_seen"]):
+    raise RuntimeError(f"Gate 0.5 FAILED: mid-epoch resume did not advance cleanly: step5={s5}, step10={s10}")
+
+audit = {
+    "gate": "Gate0.5_Train_DryRun",
+    "phase1_report": r1,
+    "phase2_report": r2,
+    "checkpoint_states": states,
+    "max_peak_vram_gb": round(max_vram, 2),
+    "vram_under_55gb": max_vram < 55.0,
+    "resume_samples_advanced": s10["samples_seen"] > s5["samples_seen"],
+    "passed": True,
+}
+out_path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+print(json.dumps(audit, indent=2))
+PY
+    rm -rf "${DRYRUN_ROOT}"
+    echo "=== Gate 0.5 Pre-flight PASSED ==="
+    ;;
+
   stage2-baselines)
     echo "=== Stage 2: Locked Baselines (Run A AR + Run B Bundled DSpark, ${CUDAGRAPH_MODE}) ==="
     python3 src/benchmark_vllm.py \
@@ -129,12 +408,19 @@ case "${cmd}" in
     ;;
 
   pilot)
-    echo "=== Running Gate G3.1 200-prompt trace pilot (${CUDAGRAPH_MODE}) ==="
+    echo "=== Running Gate G3.1 500-prompt trace pilot (high@12288, ${CUDAGRAPH_MODE}) ==="
     python3 src/generate_traces.py \
       --drive-root "${EXP_ROOT}" \
-      --prompts-path "${EXP_ROOT}/data/coding_prompts_100k.jsonl" \
-      --max-prompts 200 \
-      --max-num-seqs 256 \
+      --prompts-path "${PROMPTS_PATH}" \
+      --max-prompts 500 \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --max-num-seqs 128 \
+      --shard-size 256 \
+      --temperature 1.0 \
+      --top-p 0.95 \
+      --kv-cache-dtype auto \
       --cudagraph-mode "${CUDAGRAPH_MODE}" \
       --reasoning-effort "${REASONING_EFFORT}" \
       --pilot \
@@ -144,15 +430,27 @@ case "${cmd}" in
   traces-5k|traces-25k|traces-71k)
     MAX_PROMPTS="${cmd#traces-}"
     MAX_PROMPTS="${MAX_PROMPTS/k/000}"
-    [[ "${cmd}" == "traces-71k" ]] && MAX_PROMPTS=71024
+    if [[ "${cmd}" == "traces-71k" ]]; then
+      if [[ -f "${PROMPTS_PATH}" ]]; then
+        MAX_PROMPTS="$(wc -l < "${PROMPTS_PATH}" | tr -d '[:space:]')"
+      else
+        MAX_PROMPTS=78916
+      fi
+    fi
     SHARD_SIZE="${SHARD_SIZE:-256}"
-    echo "=== Generating ${MAX_PROMPTS} Pure-AR traces (max_num_seqs=256, shard=${SHARD_SIZE}, ${CUDAGRAPH_MODE}) ==="
+    echo "=== Generating ${MAX_PROMPTS} traces from ${PROMPTS_PATH} (high@12288, max_num_seqs=128, max_num_batched_tokens=2048, shard=${SHARD_SIZE}, ${CUDAGRAPH_MODE}) ==="
     python3 src/generate_traces.py \
       --drive-root "${EXP_ROOT}" \
-      --prompts-path "${EXP_ROOT}/data/coding_prompts_100k.jsonl" \
+      --prompts-path "${PROMPTS_PATH}" \
       --max-prompts "${MAX_PROMPTS}" \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --max-num-seqs 128 \
       --shard-size "${SHARD_SIZE}" \
-      --max-num-seqs 256 \
+      --temperature 1.0 \
+      --top-p 0.95 \
+      --kv-cache-dtype auto \
       --cudagraph-mode "${CUDAGRAPH_MODE}" \
       --reasoning-effort "${REASONING_EFFORT}" \
       "$@"
@@ -183,33 +481,37 @@ case "${cmd}" in
     ;;
 
   train-5k)
-    echo "=== Gate 1: 5K x 1 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}) ==="
+    echo "=== Gate 1: 5K x 3 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}, max_seq_len=8192, anchors=512, GBS=64) ==="
     python3 src/train_lilicorr.py \
       --drive-root "${EXP_ROOT}" \
       --config configs/lilicorr_inkling2_mini.yaml \
       --traces-dir "${EXP_ROOT}/traces" \
       --teacher-mode "${TEACHER_MODE}" \
       --max-prompts 5000 \
-      --epochs 1 \
-      --micro-batch-size 4 \
-      --grad-accum 32 \
+      --epochs 3 \
+      --micro-batch-size 1 \
+      --grad-accum 64 \
+      --num-anchors 512 \
+      --max-seq-len 8192 \
       --ckpt-every 50 \
       --resume \
       "$@"
     ;;
 
   train-25k)
-    echo "=== Gate 2: 25K x 2 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}) ==="
+    echo "=== Gate 2: 25K x 4 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}, max_seq_len=8192, anchors=512, GBS=64) ==="
     python3 src/train_lilicorr.py \
       --drive-root "${EXP_ROOT}" \
       --config configs/lilicorr_inkling2_mini.yaml \
       --traces-dir "${EXP_ROOT}/traces" \
       --teacher-mode "${TEACHER_MODE}" \
       --max-prompts 25000 \
-      --epochs 2 \
-      --micro-batch-size 4 \
-      --grad-accum 32 \
-      --ckpt-every 50 \
+      --epochs 4 \
+      --micro-batch-size 1 \
+      --grad-accum 64 \
+      --num-anchors 512 \
+      --max-seq-len 8192 \
+      --ckpt-every 100 \
       --resume \
       "$@"
     ;;
@@ -248,22 +550,24 @@ Usage: ./scripts/nebius_run.sh <command> [extra args...]
 Commands (all write RC=<exit_code> to DONE_FLAG on EXIT):
   bootstrap         Install local-SSD venv, vLLM nightly cu130, transformers>=5.24, ModelOpt, FlashInfer kernels
   gate0             Run Stage 0 audit (env, vllm, taps, vram, resume)
+  mix-90-10         Build stratified 90% coding / 10% general (chat+math) prompt JSONL
+  gate05            Run ~20-min Gate 0.5 pre-flight (90/10 mix, 200-prompt AR vs DSpark A/B, 500-prompt pilot, 10-step train+resume dry-run)
   stage2-baselines  Run Stage 2 baselines (Run A AR + Run B Bundled DSpark)
-  pilot             Run 200-prompt Gate G3.1 trace pilot
-  traces-5k         Generate 5K Pure-AR traces (Gate 1)
+  pilot             Run 500-prompt Gate G3.1 trace pilot (high@12288)
+  traces-5k         Generate 5K traces (high@12288, max_model_len=16384, max_num_batched_tokens=2048, max_num_seqs=128)
   extract-5k        Extract Option C NVFP4 hidden-state chunks for 5K traces
-  train-5k          Train 5K x 1 ep LiLiCorr drafter on RTX PRO 6000 (Gate 1)
-  traces-25k        Generate 25K Pure-AR traces (Gate 2)
+  train-5k          Train 5K x 3 ep LiLiCorr drafter on RTX PRO 6000 (Gate 1: max_seq_len=8192, anchors=512, GBS=64)
+  traces-25k        Generate 25K traces (Gate 2)
   extract-25k       Extract Option C NVFP4 hidden-state chunks for 25K traces
-  train-25k         Train 25K x 2 ep LiLiCorr drafter on RTX PRO 6000 (Gate 2)
-  traces-71k        Generate full 71K Pure-AR traces (Gate 3)
+  train-25k         Train 25K x 4 ep LiLiCorr drafter on RTX PRO 6000 (Gate 2: max_seq_len=8192, anchors=512, GBS=64)
+  traces-71k        Generate full ~78.9K (90/10) traces (Gate 3)
   offline-verify    Run 30-prompt offline verification harness (Gate G5.1; alias: verify)
   stage5-runc       Apply vLLM LiLiCorr patch & run Stage 5 Run C benchmark
   compare           Compare Run A vs Run B vs Run C benchmark metrics
 
 Environment overrides:
-  EXP_ROOT=/mnt/exp  TEACHER_MODE=vllm_inline  CUDAGRAPH_MODE=FULL_AND_PIECEWISE
-  REASONING_EFFORT=high  DONE_FLAG=/mnt/exp/logs/<cmd>.done
+  EXP_ROOT=/mnt/exp  PROMPTS_PATH=<auto 90/10 or 100k>  TEACHER_MODE=vllm_inline
+  CUDAGRAPH_MODE=FULL_AND_PIECEWISE  REASONING_EFFORT=high  DONE_FLAG=/mnt/exp/logs/<cmd>.done
 EOF
     ;;
 

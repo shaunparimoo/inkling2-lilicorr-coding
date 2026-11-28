@@ -101,7 +101,7 @@ loss:
   # Reference `base` variant (hinge disabled):
   #   dflash_lilicorr_w_ce: 0.25, dflash_lilicorr_w_margin: 0.0, dflash_lilicorr_w_pen: 0.25
   dflash_loss_objective: decay
-  dflash_loss_decay_factor: 7.0      # Note: tune or verify for dflash_block_size=8 vs 16
+  dflash_loss_decay_factor: 4.0      # Exact DFlash Eq. 4 for dflash_block_size=8
   dflash_lilicorr_w_ce: 0.125
   dflash_lilicorr_w_margin: 0.125
   dflash_lilicorr_w_pen: 0.25
@@ -113,15 +113,18 @@ loss:
   distractor_weight: 0.25
   hinge_loss: true
   hinge_margin: 2.0
-  chunk_size: 1024                   # Chunked lm_head + FP32 soft-cap + KL (< 3.5 GB hard VRAM cap)
-  anchor_positions_per_seq: 512      # Slice hidden states to sampled assistant anchors BEFORE lm_head
+  chunk_size: 1024                   # Chunked lm_head + FP32 soft-cap + KL (< 2 GB peak logit VRAM)
+  lm_head_chunk_blocks: 64           # 64 anchor blocks/chunk (64*7=448 tokens/chunk)
+  anchor_positions_per_seq: 512      # Matches NVIDIA ModelOpt dflash.yaml (512 anchors/seq)
   mask_prompt_tokens: true           # Loss masked to -100 on user/system prompt tokens
   unmask_reasoning_tokens: true      # Keep <|content_thinking|>, <|content_text|>, <|end_message|> unmasked
 
 data:
   traces_dir: /content/drive/MyDrive/inkling2_lilicorr_exp/traces
-  max_seq_len: 4096                  # Truncate/pack window for Stage 4 online training
-  max_prompts_gate2: 25000           # Primary Gate 2 milestone (25K x 2 ep = 391 steps)
+  max_seq_len: 8192                  # Stage 4a training window (50/50 prefix vs tail on longer traces)
+  teacher_max_model_len: 16384       # Teacher prefill ceiling (supports 32768/65536 for Stage 4b)
+  window_mode: prefix_tail_50_50     # Deterministic 50/50 prefix [:8192] vs tail [-8192:]
+  max_prompts_gate2: 25000           # Primary Gate 2 milestone (25K x 2 ep, GBS=64 -> ~782 steps)
   max_prompts_gate3: 100000          # Optional Gate 3 full scale (100K x 2-3 ep)
   num_workers: 2
   pin_memory: true
@@ -129,35 +132,41 @@ data:
 optimizer:
   type: adamw
   fused: true
-  lr: 4.0e-4                         # STAGE-0-VERIFY: confirm peak LR (3e-4 to 6e-4) in lilicorr.yaml
+  # Exact arXiv:2608.20530 split AdamW recipe:
+  #   - DFlash backbone: lr=6.0e-4, weight_decay=0.0
+  #   - LiLiCorr scoring head (lilicorr.*): lr=1.5e-4, weight_decay=0.01
+  lr: 6.0e-4
+  weight_decay: 0.0
+  lilicorr_lr: 1.5e-4
+  lilicorr_weight_decay: 0.01
   betas: [0.9, 0.95]
   eps: 1.0e-8
-  weight_decay: 0.01
   max_grad_norm: 1.0
   lr_scheduler: cosine
-  warmup_ratio: 0.04                 # 3-5% linear warmup
+  warmup_ratio: 0.04                 # 4% linear warmup
   min_lr_ratio: 0.1
 
 training:
-  epochs: 2                          # Gate 2 primary target: 25K x 2 epochs (~391 optimizer steps)
-  global_batch_size: 128             # Locked effective batch size = 128 across H100 and G4
+  epochs: 2                          # Stage 4a target: 25K x 2 epochs (GBS=64 -> ~782 optimizer steps)
+  global_batch_size: 64              # Final Stage 4a recipe: micro_batch_size=1, grad_accum=64
   length_bucketed_batches: true      # Mega-batch length sorting (~25-35% less teacher pad compute)
   compile_drafter: true              # torch.compile(drafter, dynamic=True); teacher remains uncompiled
+  grad_checkpoint: false             # Forward-compatible Stage 4b hook (zero overhead when false)
   # Primary Option A: H100 SXM5 (80 GB HBM3, sm_90)
   h100_profile:
     expected_sku: H100
-    micro_batch_size: 2
-    grad_accum: 64                   # 2 * 64 = 128
+    micro_batch_size: 1
+    grad_accum: 64                   # 1 * 64 = 64
     max_vram_gb: 74.0                # Gate G0.4 / G4.2 hard ceiling (~6+ GB headroom)
   # Primary Single-SKU (Nebius / G4): RTX PRO 6000 Blackwell (96 GB GDDR7, sm_120)
   g4_fallback_profile:
     expected_sku: RTX PRO 6000
-    micro_batch_size: 4
-    grad_accum: 32                   # 4 * 32 = 128
+    micro_batch_size: 1
+    grad_accum: 64                   # 1 * 64 = 64
     max_vram_gb: 80.0                # Gate G0.4 ceiling (85 GB hard OOM trigger)
   # Default active settings: RTX PRO 6000 single-SKU (overridable by CLI flags)
-  micro_batch_size: 4
-  grad_accum: 32
+  micro_batch_size: 1
+  grad_accum: 64
   heartbeat_every_steps: 10
   log_every_steps: 5
   soft_stop_hours: 20.0              # 4h safety margin before 24h hard cap

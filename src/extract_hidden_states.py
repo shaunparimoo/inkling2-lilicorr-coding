@@ -181,6 +181,16 @@ def _extract_shared_weights_from_vllm_model(model: Any) -> SharedTargetWeights:
     )
 
 
+def slice_hidden_window(hidden: torch.Tensor, start: int = 0, end: int | None = None) -> torch.Tensor:
+    """Return a contiguous `[end - start, D]` slice from a `[L, D]` extracted hidden tensor."""
+    seq_len = int(hidden.shape[0])
+    s = max(0, int(start))
+    e = seq_len if end is None else min(seq_len, int(end))
+    if s >= e:
+        raise ValueError(f"Invalid hidden window [{s}:{e}] for seq_len={seq_len}.")
+    return hidden[s:e].contiguous()
+
+
 class VllmInkling2Teacher:
     """In-process vLLM NVFP4+MXFP8 teacher capturing native `[5, 23, 41, 48]` aux hidden states.
 
@@ -191,7 +201,9 @@ class VllmInkling2Teacher:
     def __init__(
         self,
         model_id: str = "thinkingmachines/Inkling-2-Mini",
-        max_model_len: int = 4096,
+        max_model_len: int = 16384,
+        max_num_batched_tokens: int = 2048,
+        max_num_seqs: int = 1,
         gpu_memory_utilization: float = 0.35,
         tap_visits: tuple[int, ...] = INKLING2_TAP_VISITS,
         seed: int = 42,
@@ -204,17 +216,24 @@ class VllmInkling2Teacher:
 
         self.model_id = model_id
         self.max_model_len = int(max_model_len)
+        self.max_num_batched_tokens = int(max_num_batched_tokens)
+        self.max_num_seqs = int(max_num_seqs)
         self.tap_visits = tuple(int(v) for v in tap_visits)
         self._recording = False
+        self._target_seq_len: int = 0
+        self._captured_tokens: int = 0
         self._capture_device: torch.device | str = "cpu"
         self._captured_chunks: list[torch.Tensor] = []
         self._hook_handle: Any = None
         self.shared_weights: SharedTargetWeights | None = None
 
         LOGGER.info(
-            "Initializing vLLM NVFP4 teacher %s (max_model_len=%d, gpu_mem_util=%.2f, eager=%s, taps=%s)",
+            "Initializing vLLM NVFP4 teacher %s (max_model_len=%d, max_num_batched_tokens=%d, "
+            "max_num_seqs=%d, gpu_mem_util=%.2f, eager=%s, taps=%s)",
             model_id,
             self.max_model_len,
+            self.max_num_batched_tokens,
+            self.max_num_seqs,
             gpu_memory_utilization,
             enforce_eager,
             self.tap_visits,
@@ -222,7 +241,8 @@ class VllmInkling2Teacher:
         self.llm = LLM(
             model=model_id,
             max_model_len=self.max_model_len,
-            max_num_seqs=4,
+            max_num_batched_tokens=self.max_num_batched_tokens,
+            max_num_seqs=self.max_num_seqs,
             gpu_memory_utilization=float(gpu_memory_utilization),
             enable_prefix_caching=False,
             enforce_eager=bool(enforce_eager),
@@ -258,13 +278,20 @@ class VllmInkling2Teacher:
             def _capture_and_unwrap(_module: nn.Module, _args: Any, output: Any) -> Any:
                 if isinstance(output, tuple) and len(output) == 2:
                     out_hidden, aux_list = output
-                    if teacher_self._recording:
+                    if teacher_self._recording and teacher_self._captured_tokens < teacher_self._target_seq_len:
                         if len(aux_list) != expected_taps:
                             raise RuntimeError(
                                 f"Expected {expected_taps} aux hidden states for taps "
                                 f"{teacher_self.tap_visits}, got {len(aux_list)}."
                             )
-                        cat = torch.cat(aux_list, dim=-1).detach()
+                        remaining = teacher_self._target_seq_len - teacher_self._captured_tokens
+                        n_tok = int(aux_list[0].shape[0])
+                        if n_tok > remaining:
+                            cat = torch.cat([t[:remaining] for t in aux_list], dim=-1).detach()
+                            teacher_self._captured_tokens += remaining
+                        else:
+                            cat = torch.cat(aux_list, dim=-1).detach()
+                            teacher_self._captured_tokens += n_tok
                         captured_ref.append(cat.to(device=teacher_self._capture_device, dtype=torch.bfloat16))
                     # Unwrap back to single tensor so non-speculative GPUModelRunner succeeds
                     return out_hidden
@@ -295,6 +322,7 @@ class VllmInkling2Teacher:
     ) -> torch.Tensor:
         """Run 1 faithful NVFP4 prefill pass and return `[L, 4 * 2304]` BF16 target hidden states.
 
+        Supports sequences up to `self.max_model_len` (default 16384; configurable to 32768/65536).
         The last 2304 channels (`[:, -2304:]`) are the post-final-RMSNorm `out` (visit 48).
         """
         seq_len = len(token_ids)
@@ -306,6 +334,8 @@ class VllmInkling2Teacher:
 
         self._captured_chunks.clear()
         self._capture_device = out_device
+        self._target_seq_len = seq_len
+        self._captured_tokens = 0
         self._recording = True
         try:
             self.llm.generate(
@@ -315,6 +345,8 @@ class VllmInkling2Teacher:
             )
         finally:
             self._recording = False
+            self._target_seq_len = 0
+            self._captured_tokens = 0
 
         if not self._captured_chunks:
             raise RuntimeError(
@@ -338,6 +370,20 @@ class VllmInkling2Teacher:
         if not torch.isfinite(hidden).all():
             raise RuntimeError("Non-finite values detected in vLLM NVFP4 teacher hidden states!")
         return hidden
+
+    @torch.no_grad()
+    def extract_window(
+        self,
+        token_ids: list[int],
+        window_start: int = 0,
+        window_end: int | None = None,
+        out_device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Extract hidden states for `[window_start:window_end]` with full causal prefix context."""
+        if window_end is not None and window_end < len(token_ids):
+            token_ids = token_ids[:window_end]
+        full_hidden = self.extract_sequence(token_ids, out_device=out_device)
+        return slice_hidden_window(full_hidden, start=window_start, end=window_end)
 
     def close(self) -> None:
         if self._hook_handle is not None:
@@ -367,7 +413,7 @@ def load_trace_slice(
     traces_dir: Path,
     start_idx: int = 0,
     max_prompts: int = 5000,
-    max_seq_len: int = 4096,
+    max_seq_len: int = 16384,
 ) -> list[dict[str, Any]]:
     """Load `[start_idx : start_idx + max_prompts]` valid traces from Stage 3 Parquet shards."""
     import pyarrow.parquet as pq
@@ -476,7 +522,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--start-idx", type=int, default=0)
     parser.add_argument("--max-prompts", type=int, default=500)
     parser.add_argument("--chunk-prompts", type=int, default=250)
-    parser.add_argument("--max-seq-len", type=int, default=4096)
+    parser.add_argument("--max-seq-len", type=int, default=16384)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    parser.add_argument("--max-num-seqs", type=int, default=1)
     parser.add_argument("--max-disk-gb", type=float, default=25.0)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.55)
     parser.add_argument("--seed", type=int, default=42)
@@ -505,6 +553,8 @@ def main(argv: list[str] | None = None) -> int:
     with VllmInkling2Teacher(
         model_id=args.model_id,
         max_model_len=args.max_seq_len,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        max_num_seqs=args.max_num_seqs,
         gpu_memory_utilization=args.gpu_memory_utilization,
         seed=args.seed,
     ) as teacher:

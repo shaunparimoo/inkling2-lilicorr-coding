@@ -22,8 +22,9 @@ Supported `--teacher-mode` options:
 Training objective (exact ModelOpt `HFLiLiCorrModel` `margin` variant + Inkling-2-Mini numerics):
   - Real `modelopt.torch.speculative.plugins.modeling_lilicorr.LiLiCorrModule` (with a
     schema-identical `StandaloneLiLiCorrModule` fallback for CPU/unit-test environments).
-  - Backbone DFlash loss (`origin_loss`): exponential position decay (`decay_factor=7.0`)
-    cross-entropy over predicted slots `1..7` (`dflash_block_size=8`, `mask_token_id=200007`).
+  - Backbone DFlash loss (`origin_loss`): exponential position decay (`decay_factor=4.0`)
+    cross-entropy over predicted slots `1..7` (`dflash_block_size=8`, `mask_token_id=200007`),
+    with chunked `lm_head` (`--lm-head-chunk-blocks 64`) keeping peak logit VRAM `< 2 GiB`.
   - LiLiCorr candidate-lattice loss (`lilicorr_loss`, `candidate_topk=8`):
       `total_loss = origin_loss + 0.125 * L_ce + 0.125 * L_margin(2.0) + 0.25 * L_pen`
     with exact FP32 soft-cap-before-mask (`30.0 * tanh(x / 30.0)`, mask `>= 200058` to `-inf`).
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import logging
 import math
@@ -51,6 +53,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from torch.utils.data import DataLoader, Dataset
 
 # Allow running both as `python src/train_lilicorr.py` and `python -m src.train_lilicorr`
@@ -117,7 +120,7 @@ def load_yaml_config(path: str | Path) -> dict[str, Any]:
 def build_assistant_loss_mask(
     prompt_len: int,
     completion_len: int,
-    max_seq_len: int = 4096,
+    max_seq_len: int = 8192,
 ) -> tuple[int, torch.Tensor]:
     """Construct boolean mask that is True strictly on assistant completion tokens.
 
@@ -130,6 +133,89 @@ def build_assistant_loss_mask(
     if prompt_len < total_len:
         mask[prompt_len:total_len] = True
     return total_len, mask
+
+
+def select_window_bounds(
+    seq_len: int,
+    max_seq_len: int,
+    *,
+    epoch: int = 0,
+    sample_idx: int = 0,
+    seed: int = 42,
+    window_mode: str = "prefix_tail_50_50",
+) -> tuple[int, int, str]:
+    """Deterministically pick prefix `[:max_seq_len]` or tail `[-max_seq_len:]` (50/50) if `seq_len > max_seq_len`.
+
+    Deterministic per `(seed, epoch, sample_idx)` using BLAKE2b so `--resume` reproduces
+    identical windows regardless of `PYTHONHASHSEED`.
+    """
+    if seq_len <= max_seq_len:
+        return 0, seq_len, "full"
+    if window_mode == "prefix":
+        return 0, max_seq_len, "prefix"
+    if window_mode == "tail":
+        return seq_len - max_seq_len, seq_len, "tail"
+    digest = hashlib.blake2b(
+        f"{int(seed)}:{int(epoch)}:{int(sample_idx)}".encode("utf-8"),
+        digest_size=8,
+    ).digest()
+    use_tail = (int.from_bytes(digest, "little") & 1) == 1
+    if use_tail:
+        return seq_len - max_seq_len, seq_len, "tail"
+    return 0, max_seq_len, "prefix"
+
+
+def slice_sample_window(
+    sample: dict[str, Any],
+    max_seq_len: int = 8192,
+    *,
+    epoch: int = 0,
+    sample_idx: int = 0,
+    seed: int = 42,
+    window_mode: str = "prefix_tail_50_50",
+    teacher_max_model_len: int = 16384,
+) -> dict[str, Any]:
+    """Slice a raw or pre-extracted sample with exact alignment across `input_ids`, `assistant_mask`, and `target_hidden`.
+
+    Prompt tokens are accurately masked (`False`) even on tail windows that overlap the prompt.
+    """
+    eff_teacher_cap = max(int(teacher_max_model_len), int(max_seq_len))
+    if "input_ids" in sample and "assistant_mask" in sample:
+        ids_raw = sample["input_ids"]
+        full_ids = (
+            ids_raw.tolist()[:eff_teacher_cap]
+            if isinstance(ids_raw, torch.Tensor)
+            else list(ids_raw)[:eff_teacher_cap]
+        )
+        full_mask = sample["assistant_mask"][: len(full_ids)].bool()
+    else:
+        prompt_ids = list(sample["prompt_token_ids"])
+        comp_ids = list(sample["completion_token_ids"])
+        full_ids = (prompt_ids + comp_ids)[:eff_teacher_cap]
+        _, full_mask = build_assistant_loss_mask(
+            len(prompt_ids), len(comp_ids), max_seq_len=len(full_ids)
+        )
+
+    start, end, mode = select_window_bounds(
+        len(full_ids),
+        max_seq_len,
+        epoch=epoch,
+        sample_idx=sample_idx,
+        seed=seed,
+        window_mode=window_mode,
+    )
+    out: dict[str, Any] = {
+        "window_ids": full_ids[start:end],
+        "window_mask": full_mask[start:end],
+        "window_start": start,
+        "window_end": end,
+        "window_mode": mode,
+        # Strictly causal teacher only needs tokens up to `end`
+        "teacher_ids": full_ids[:end],
+    }
+    if "target_hidden" in sample:
+        out["target_hidden"] = sample["target_hidden"][start:end]
+    return out
 
 
 def sample_anchor_positions(
@@ -164,7 +250,7 @@ def sample_anchor_positions(
 def sample_dflash_anchors(
     loss_mask: torch.Tensor,
     block_size: int = DEFAULT_BLOCK_SIZE,
-    num_anchors: int = 64,
+    num_anchors: int = 512,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """ModelOpt-exact random anchor sampling returning `(anchor_positions [B, N], block_keep_mask [B, N])`.
@@ -206,26 +292,39 @@ def sample_dflash_anchors(
 def collate_right_padded_batch(
     samples: list[dict[str, Any]],
     pad_token_id: int = 199999,
-    max_seq_len: int = 4096,
+    max_seq_len: int = 8192,
     pad_to_multiple_of: int = DEFAULT_BLOCK_SIZE,
+    *,
+    epoch: int = 0,
+    seed: int = 42,
+    window_mode: str = "prefix_tail_50_50",
+    teacher_max_model_len: int = 16384,
 ) -> dict[str, torch.Tensor]:
-    """Right-pad variable-length trace samples (optionally carrying pre-extracted `target_hidden`)."""
+    """Right-pad variable-length trace samples with deterministic prefix/tail windowing."""
     seqs: list[list[int]] = []
     masks: list[torch.Tensor] = []
+    teacher_seqs: list[list[int]] = []
+    win_starts: list[int] = []
+    sliced_hiddens: list[torch.Tensor] = []
     has_hidden = "target_hidden" in samples[0]
 
-    for s in samples:
-        if "input_ids" in s and "assistant_mask" in s:
-            ids = s["input_ids"]
-            full_ids = ids.tolist()[:max_seq_len] if isinstance(ids, torch.Tensor) else list(ids)[:max_seq_len]
-            amask = s["assistant_mask"][: len(full_ids)].bool()
-        else:
-            prompt_ids = list(s["prompt_token_ids"])
-            comp_ids = list(s["completion_token_ids"])
-            full_ids = (prompt_ids + comp_ids)[:max_seq_len]
-            _, amask = build_assistant_loss_mask(len(prompt_ids), len(comp_ids), max_seq_len=max_seq_len)
-        seqs.append(full_ids)
-        masks.append(amask)
+    for local_i, s in enumerate(samples):
+        s_idx = int(s.get("sample_idx", local_i))
+        sliced = slice_sample_window(
+            s,
+            max_seq_len=max_seq_len,
+            epoch=epoch,
+            sample_idx=s_idx,
+            seed=seed,
+            window_mode=window_mode,
+            teacher_max_model_len=teacher_max_model_len,
+        )
+        seqs.append(sliced["window_ids"])
+        masks.append(sliced["window_mask"])
+        teacher_seqs.append(sliced["teacher_ids"])
+        win_starts.append(int(sliced["window_start"]))
+        if has_hidden:
+            sliced_hiddens.append(sliced["target_hidden"])
 
     max_len = max(len(x) for x in seqs)
     if pad_to_multiple_of > 1 and (max_len % pad_to_multiple_of) != 0:
@@ -237,6 +336,7 @@ def collate_right_padded_batch(
     assistant_mask = torch.zeros((batch_size, max_len), dtype=torch.bool)
     labels = torch.full((batch_size, max_len), -100, dtype=torch.long)
     seq_lens = torch.tensor([len(x) for x in seqs], dtype=torch.long)
+    window_starts_t = torch.tensor(win_starts, dtype=torch.long)
 
     for i, (ids, amask) in enumerate(zip(seqs, masks)):
         length = len(ids)
@@ -253,15 +353,23 @@ def collate_right_padded_batch(
         "assistant_mask": assistant_mask,
         "labels": labels,
         "seq_lens": seq_lens,
+        "window_starts": window_starts_t,
     }
 
     if has_hidden:
-        hidden_dim = int(samples[0]["target_hidden"].shape[-1])
+        hidden_dim = int(sliced_hiddens[0].shape[-1])
         target_hidden = torch.zeros((batch_size, max_len, hidden_dim), dtype=torch.bfloat16)
-        for i, s in enumerate(samples):
-            h = s["target_hidden"][: len(seqs[i])]
+        for i, h in enumerate(sliced_hiddens):
             target_hidden[i, : h.shape[0]] = h.to(torch.bfloat16)
         batch["target_hidden"] = target_hidden
+    elif any(ws > 0 for ws in win_starts):
+        max_t_len = max(len(x) for x in teacher_seqs)
+        teacher_input_ids = torch.full((batch_size, max_t_len), pad_token_id, dtype=torch.long)
+        teacher_seq_lens = torch.tensor([len(x) for x in teacher_seqs], dtype=torch.long)
+        for i, t_seq in enumerate(teacher_seqs):
+            teacher_input_ids[i, : len(t_seq)] = torch.tensor(t_seq, dtype=torch.long)
+        batch["teacher_input_ids"] = teacher_input_ids
+        batch["teacher_seq_lens"] = teacher_seq_lens
 
     return batch
 
@@ -516,9 +624,14 @@ class ParquetTraceDataset(Dataset):
         return len(self.records)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        return self.records[idx]
+        rec = self.records[idx]
+        return {
+            "sample_idx": idx,
+            "prompt_token_ids": rec["prompt_token_ids"],
+            "completion_token_ids": rec["completion_token_ids"],
+        }
 
-    def sample_lengths(self, max_seq_len: int = 4096) -> list[int]:
+    def sample_lengths(self, max_seq_len: int = 8192) -> list[int]:
         return [
             min(len(r["prompt_token_ids"]) + len(r["completion_token_ids"]), max_seq_len)
             for r in self.records
@@ -535,9 +648,12 @@ class ChunkListDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        return self.samples[idx]
+        s = self.samples[idx]
+        if "sample_idx" in s:
+            return s
+        return {**s, "sample_idx": idx}
 
-    def sample_lengths(self, max_seq_len: int = 4096) -> list[int]:
+    def sample_lengths(self, max_seq_len: int = 8192) -> list[int]:
         return [min(int(s["input_ids"].shape[0]), max_seq_len) for s in self.samples]
 
 
@@ -868,6 +984,7 @@ class StandaloneLiLiCorrModule(nn.Module):
         self.projector_type = getattr(config, "projector_type", "lilicorr")
         self.head_dim = int(config.head_dim)
         self.rope_theta = float(getattr(config, "rope_theta", DEFAULT_DRAFT_ROPE_THETA))
+        self.gradient_checkpointing: bool = False
 
         self.fc = nn.Linear(len(self.target_layer_ids) * config.hidden_size, config.hidden_size, bias=False)
         self.hidden_norm = _StandaloneRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -948,8 +1065,160 @@ class StandaloneLiLiCorrModule(nn.Module):
 
         hidden_states = noise_embedding
         for layer in self.layers:
-            hidden_states = layer(hidden_states, projected_ctx, cos, sin, attention_mask=attention_mask)
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                hidden_states = torch_checkpoint(
+                    layer,
+                    hidden_states,
+                    projected_ctx,
+                    cos,
+                    sin,
+                    attention_mask,
+                    use_reentrant=False,
+                )
+            else:
+                hidden_states = layer(hidden_states, projected_ctx, cos, sin, attention_mask=attention_mask)
         return self.norm(hidden_states)
+
+
+def enable_dflash_gradient_checkpointing(drafter: nn.Module) -> int:
+    """Enable activation checkpointing on the DFlash backbone layers (Stage 4b hook; zero overhead when off).
+
+    Works cleanly for both real ModelOpt `LiLiCorrModule` and `StandaloneLiLiCorrModule`.
+    Returns the number of DFlash layers enabled for gradient checkpointing.
+    """
+    raw = unwrap_module(drafter)
+    if isinstance(raw, StandaloneLiLiCorrModule):
+        raw.gradient_checkpointing = True
+        return len(raw.layers)
+
+    if hasattr(raw, "gradient_checkpointing_enable") and callable(raw.gradient_checkpointing_enable):
+        raw.gradient_checkpointing_enable()
+        layers = getattr(raw, "layers", [])
+        return len(layers)
+
+    layers = getattr(raw, "layers", None)
+    if layers is None:
+        raise RuntimeError(f"Cannot enable gradient checkpointing: {type(raw).__name__} has no `.layers`.")
+
+    wrapped = 0
+    for layer in layers:
+        if getattr(layer, "_lilicorr_grad_ckpt_wrapped", False):
+            wrapped += 1
+            continue
+        orig_forward = layer.forward
+
+        def _make_ckpt_forward(fn, mod):
+            def _ckpt_forward(*args: Any, **kwargs: Any) -> Any:
+                if mod.training and torch.is_grad_enabled():
+                    return torch_checkpoint(fn, *args, use_reentrant=False, **kwargs)
+                return fn(*args, **kwargs)
+
+            return _ckpt_forward
+
+        layer.forward = _make_ckpt_forward(orig_forward, layer)
+        layer._lilicorr_grad_ckpt_wrapped = True
+        wrapped += 1
+    return wrapped
+
+
+def build_optimizer_param_groups(
+    drafter: nn.Module,
+    *,
+    backbone_lr: float = 6.0e-4,
+    backbone_weight_decay: float = 0.0,
+    lilicorr_lr: float = 1.5e-4,
+    lilicorr_weight_decay: float = 0.01,
+) -> list[dict[str, Any]]:
+    """Build split AdamW parameter groups per arXiv:2608.20530.
+
+    - DFlash backbone params: `lr=6e-4, weight_decay=0.0`
+    - LiLiCorr scoring head (`lilicorr.*` params): `lr=1.5e-4, weight_decay=0.01`
+    """
+    raw = unwrap_module(drafter)
+    backbone_params: list[nn.Parameter] = []
+    lilicorr_params: list[nn.Parameter] = []
+    for name, param in raw.named_parameters():
+        if not param.requires_grad:
+            continue
+        if name.startswith("lilicorr.") or ".lilicorr." in name:
+            lilicorr_params.append(param)
+        else:
+            backbone_params.append(param)
+
+    groups: list[dict[str, Any]] = []
+    if backbone_params:
+        groups.append(
+            {
+                "name": "dflash_backbone",
+                "params": backbone_params,
+                "lr": float(backbone_lr),
+                "weight_decay": float(backbone_weight_decay),
+            }
+        )
+    if lilicorr_params:
+        groups.append(
+            {
+                "name": "lilicorr_head",
+                "params": lilicorr_params,
+                "lr": float(lilicorr_lr),
+                "weight_decay": float(lilicorr_weight_decay),
+            }
+        )
+    return groups
+
+
+def load_init_weights_from_checkpoint(
+    drafter: nn.Module,
+    init_from: Path,
+    device: torch.device | str = "cpu",
+) -> Path:
+    """Load draft-only weights from a prior Stage 4a checkpoint/export for warm-start (fresh optimizer/scheduler)."""
+    from safetensors.torch import load_file
+
+    init_path = Path(init_from)
+    if init_path.is_dir():
+        if (init_path / "drafter.safetensors").is_file():
+            weight_file = init_path / "drafter.safetensors"
+        elif (init_path / "model.safetensors").is_file():
+            weight_file = init_path / "model.safetensors"
+        else:
+            raise FileNotFoundError(
+                f"--init-from directory {init_path} contains neither drafter.safetensors nor model.safetensors."
+            )
+    elif init_path.is_file():
+        weight_file = init_path
+    else:
+        raise FileNotFoundError(f"--init-from path does not exist: {init_path}")
+
+    state = load_file(str(weight_file), device=str(device))
+    if not state:
+        raise RuntimeError(f"Empty safetensors state_dict in --init-from file: {weight_file}")
+
+    raw = unwrap_module(drafter)
+    # Cast loaded weights to match drafter's master dtype (FP32)
+    target_dtype = next(raw.parameters()).dtype
+    cast_state = {
+        k: (v.to(device=device, dtype=target_dtype) if v.is_floating_point() else v.to(device=device))
+        for k, v in state.items()
+    }
+    incompatible = raw.load_state_dict(cast_state, strict=False)
+    missing = [k for k in incompatible.missing_keys if "rotary_emb" not in k]
+    if missing:
+        LOGGER.warning("--init-from missing keys (%d): %s", len(missing), missing[:8])
+    if incompatible.unexpected_keys:
+        LOGGER.warning("--init-from unexpected keys (%d): %s", len(incompatible.unexpected_keys), incompatible.unexpected_keys[:8])
+    LOGGER.info("Initialized draft weights from %s (%d tensors; fresh optimizer/scheduler).", weight_file, len(cast_state))
+    return weight_file
+
+
+def skip_resumed_batches(batch_iter: Any, skip_batches: int):
+    """Yield batches from `batch_iter` after skipping the first `skip_batches` already-processed batches."""
+    skipped = 0
+    for batch in batch_iter:
+        if skipped < skip_batches:
+            skipped += 1
+            continue
+        yield batch
 
 
 def build_dflash_qwen3_config(cfg: dict[str, Any]) -> Any:
@@ -1066,17 +1335,23 @@ def compute_modelopt_lilicorr_loss(
     target_hidden: torch.Tensor,
     block_size: int = DEFAULT_BLOCK_SIZE,
     mask_token_id: int = DEFAULT_MASK_TOKEN_ID,
-    num_anchors: int = 64,
-    decay_factor: float = 7.0,
+    num_anchors: int = 512,
+    decay_factor: float = 4.0,
     w_ce: float = 0.125,
     w_margin: float = 0.125,
     w_pen: float = 0.25,
     margin: float = 2.0,
     soft_cap: float = LOGIT_SOFT_CAP,
     unpadded_vocab_size: int = UNPADDED_VOCAB_SIZE,
+    lm_head_chunk_blocks: int = 64,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact ModelOpt `HFLiLiCorrModel` training step with Inkling-2-Mini FP32 soft-cap-before-mask.
+
+    Chunks `lm_head` + FP32 soft-cap-before-mask + CE + candidate top-k across anchor blocks
+    (`lm_head_chunk_blocks=64`, i.e., `64 * 7 = 448` predicted slot tokens per chunk) using
+    activation checkpointing so peak logit VRAM stays `< 2 GiB` even at `num_anchors=512`,
+    while remaining mathematically identical to unchunked computation.
 
     Uses `base_hidden = target_hidden[..., -HIDDEN_SIZE:]` (visit 48 post-final-RMSNorm)
     to compute candidate-only teacher logits for the distractor penalty `L_pen` without
@@ -1148,48 +1423,77 @@ def compute_modelopt_lilicorr_loss(
         * torch.gather(loss_mask.unsqueeze(1).expand(-1, n_blocks, -1), 2, target_positions)
     )
 
-    # 5. Shared lm_head + mandatory FP32 soft-cap-before-mask (valid vocab [:200058])
-    raw_logits = shared_weights.project_logits(draft_hidden)
-    soft_logits = apply_softcap_and_vocab_mask(
-        raw_logits, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size
-    )
-    valid_vocab = min(soft_logits.shape[-1], unpadded_vocab_size)
-    logits = soft_logits[..., :valid_vocab].view(bsz, n_blocks, block_size, valid_vocab)
-
-    # Backbone DFlash loss: weighted CE with static exponential position decay
+    # Backbone DFlash loss weights: slot 0 always has pos_mask == 0, so only slots 1..bs-1 contribute
     if decay_factor > 0.0:
         pos_weights = pos_mask * torch.exp(-(offsets - 1).clamp(min=0).float() / decay_factor)
     else:
         pos_weights = pos_mask
-    weight_sum = pos_weights.sum() + 1e-6
+    slot_pos_weights = pos_weights[:, :, 1:]  # [B, N, num_slots]
+    weight_sum = slot_pos_weights.sum() + 1e-6
 
-    ce_per_tok = F.cross_entropy(
-        logits.reshape(-1, valid_vocab),
-        target_ids.clamp(max=valid_vocab - 1).reshape(-1),
-        reduction="none",
-    )
-    origin_loss = (ce_per_tok * pos_weights.reshape(-1)).sum() / weight_sum
+    # 5. Chunked shared lm_head + mandatory FP32 soft-cap-before-mask + CE + top-k candidates
+    valid_vocab = min(shared_weights.vocab_size, unpadded_vocab_size)
+    ground_truth = target_ids[:, :, 1:].clamp(max=valid_vocab - 1)  # [B, N, num_slots]
+    draft_slots = draft_hidden.view(bsz, n_blocks, block_size, -1)[:, :, 1:, :]  # [B, N, num_slots, H]
+
+    def _lm_head_chunk_fn(
+        h_chunk: torch.Tensor,
+        t_chunk: torch.Tensor,
+        w_chunk: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        raw_chunk = shared_weights.project_logits(h_chunk)
+        soft_chunk = apply_softcap_and_vocab_mask(
+            raw_chunk, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size
+        )
+        logits_chunk = soft_chunk[..., :valid_vocab]  # [B, C, num_slots, valid_vocab], FP32
+        ce_chunk = F.cross_entropy(
+            logits_chunk.reshape(-1, valid_vocab),
+            t_chunk.reshape(-1),
+            reduction="none",
+        )
+        ce_sum_chunk = (ce_chunk * w_chunk.reshape(-1)).sum()
+        with torch.no_grad():
+            _, cand_ids_chunk = torch.topk(logits_chunk.detach(), k=topk, dim=-1)
+        cand_logits_chunk = torch.gather(logits_chunk, -1, cand_ids_chunk)
+        log_denom_chunk = torch.logsumexp(logits_chunk, dim=-1, keepdim=True)
+        cand_lp_chunk = cand_logits_chunk - log_denom_chunk
+        return ce_sum_chunk, cand_ids_chunk, cand_lp_chunk
+
+    chunk_size = int(lm_head_chunk_blocks) if lm_head_chunk_blocks and lm_head_chunk_blocks > 0 else n_blocks
+    use_chunk_ckpt = chunk_size < n_blocks and torch.is_grad_enabled() and draft_slots.requires_grad
+
+    ce_sums: list[torch.Tensor] = []
+    cand_ids_chunks: list[torch.Tensor] = []
+    cand_lp_chunks: list[torch.Tensor] = []
+    for blk_start in range(0, n_blocks, chunk_size):
+        blk_end = min(blk_start + chunk_size, n_blocks)
+        h_c = draft_slots[:, blk_start:blk_end, :, :]
+        t_c = ground_truth[:, blk_start:blk_end, :]
+        w_c = slot_pos_weights[:, blk_start:blk_end, :]
+        if use_chunk_ckpt:
+            ce_s, c_ids, c_lp = torch_checkpoint(_lm_head_chunk_fn, h_c, t_c, w_c, use_reentrant=False)
+        else:
+            ce_s, c_ids, c_lp = _lm_head_chunk_fn(h_c, t_c, w_c)
+        ce_sums.append(ce_s)
+        cand_ids_chunks.append(c_ids)
+        cand_lp_chunks.append(c_lp)
+
+    origin_loss = torch.stack(ce_sums).sum() / weight_sum
 
     # 6. LiLiCorr candidate-lattice reranker loss (exact `HFLiLiCorrModel._compute_lilicorr_loss`)
     batch_blocks = bsz * n_blocks
-    logits_slots = logits[:, :, 1:, :].reshape(batch_blocks, num_slots, valid_vocab)
-    ground_truth = target_ids[:, :, 1:].clamp(max=valid_vocab - 1)
     gt_flat = ground_truth.reshape(batch_blocks, num_slots)
     slot_mask = pos_mask[:, :, 1:] > 0.5
     valid_block = slot_mask.all(dim=-1).reshape(batch_blocks, 1)
 
+    candidate_ids = torch.cat(cand_ids_chunks, dim=1).reshape(batch_blocks, num_slots, topk)
+    candidate_log_probs = torch.cat(cand_lp_chunks, dim=1).reshape(batch_blocks, num_slots, topk)
+
     with torch.no_grad():
-        _, candidate_ids = torch.topk(logits_slots.detach(), k=topk, dim=-1)
         gt_hits = candidate_ids == gt_flat.unsqueeze(-1)
         gt_in_slot = gt_hits.any(dim=-1)
         gt_indices = gt_hits.long().argmax(dim=-1)
 
-    # Re-attach autograd to backbone logits via soft-value channel
-    candidate_logits = torch.gather(logits_slots, 2, candidate_ids).float()
-    log_denom = torch.logsumexp(logits_slots.float(), dim=-1, keepdim=True)
-    candidate_log_probs = candidate_logits - log_denom
-
-    draft_slots = draft_hidden.view(bsz, n_blocks, block_size, -1)[:, :, 1:, :]
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
         start_scores, pair_scores = raw_drafter.score_lattice(
             candidate_token_ids=candidate_ids.view(bsz, n_blocks, num_slots, topk),
@@ -1336,8 +1640,10 @@ def save_draft_only_checkpoint(
     local_ckpt_root: Path,
     drive_ckpt_root: Path,
     keep_latest: int = 2,
+    samples_seen_in_epoch: int = 0,
+    batch_idx_in_epoch: int = 0,
 ) -> Path:
-    """Save ONLY drafter weights + optimizer/scheduler state and sync atomically to Drive."""
+    """Save ONLY drafter weights + optimizer/scheduler state + mid-epoch cursor and sync atomically to Drive."""
     from safetensors.torch import save_file
 
     ckpt_name = f"step-{global_step:05d}"
@@ -1347,11 +1653,20 @@ def save_draft_only_checkpoint(
     draft_state = _clean_draft_state_dict(drafter, dtype=None)
     save_file(draft_state, str(local_ckpt_dir / "drafter.safetensors"))
 
+    state_meta = {
+        "global_step": int(global_step),
+        "epoch": int(epoch),
+        "samples_seen": int(samples_seen),
+        "samples_seen_in_epoch": int(samples_seen_in_epoch),
+        "batch_idx_in_epoch": int(batch_idx_in_epoch),
+    }
+    (local_ckpt_dir / "trainer_state.json").write_text(
+        json.dumps(state_meta, indent=2) + "\n", encoding="utf-8"
+    )
+
     torch.save(
         {
-            "global_step": global_step,
-            "epoch": epoch,
-            "samples_seen": samples_seen,
+            **state_meta,
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "rng_cpu": torch.get_rng_state(),
@@ -1465,14 +1780,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.35,
         help="vLLM gpu_memory_utilization for vllm_inline mode (0.35 ~ 33 GiB on 96 GiB RTX PRO 6000).",
     )
+    parser.add_argument(
+        "--teacher-max-model-len",
+        type=int,
+        default=16384,
+        help="vLLM teacher max_model_len (default 16384; supports 32768/65536 for Stage 4b).",
+    )
     parser.add_argument("--max-prompts", type=int, default=25000)
     parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--micro-batch-size", type=int, default=4)
-    parser.add_argument("--grad-accum", type=int, default=32)
-    parser.add_argument("--num-anchors", type=int, default=64, help="DFlash anchor blocks per sequence (64*8=512 tok).")
+    parser.add_argument("--max-seq-len", type=int, default=8192, help="Training sequence window length (50/50 prefix/tail).")
+    parser.add_argument("--micro-batch-size", type=int, default=1)
+    parser.add_argument("--grad-accum", type=int, default=64)
+    parser.add_argument("--num-anchors", type=int, default=512, help="DFlash anchor blocks per sequence (matches ModelOpt dflash.yaml).")
+    parser.add_argument(
+        "--lm-head-chunk-blocks",
+        type=int,
+        default=64,
+        help="Anchor blocks per lm_head+softcap+CE chunk (64*7=448 tokens/chunk -> <2 GiB peak logit VRAM).",
+    )
     parser.add_argument("--ckpt-every", type=int, default=50)
     parser.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
     parser.add_argument("--no-compile-drafter", action="store_true", help="Disable torch.compile on drafter")
+    parser.add_argument(
+        "--grad-checkpoint",
+        action="store_true",
+        help="Enable activation checkpointing on the 5 DFlash layers (Stage 4b hook; zero overhead when off).",
+    )
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Initialize draft weights from a prior Stage 4a checkpoint/export with fresh optimizer & scheduler.",
+    )
     parser.add_argument("--dry-run-steps", type=int, default=0, help="If >0 (e.g. 20), run Gate G4.2 dry-run check")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--export-only", action="store_true")
@@ -1486,7 +1825,18 @@ def _iter_inline_batches(
     epoch: int,
     seed: int,
     use_length_bucket: bool,
+    *,
+    window_mode: str = "prefix_tail_50_50",
+    teacher_max_model_len: int = 16384,
 ):
+    collate = lambda b: collate_right_padded_batch(  # noqa: E731
+        b,
+        max_seq_len=max_seq_len,
+        epoch=epoch,
+        seed=seed,
+        window_mode=window_mode,
+        teacher_max_model_len=teacher_max_model_len,
+    )
     if use_length_bucket:
         sampler = LengthBucketBatchSampler(
             lengths=dataset.sample_lengths(max_seq_len=max_seq_len),
@@ -1499,15 +1849,18 @@ def _iter_inline_batches(
             dataset,
             batch_sampler=sampler,
             num_workers=0,
-            collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+            collate_fn=collate,
         )
     else:
+        gen = torch.Generator()
+        gen.manual_seed(seed + epoch)
         loader = DataLoader(
             dataset,
             batch_size=batch_size,
             shuffle=True,
+            generator=gen,
             num_workers=0,
-            collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+            collate_fn=collate,
         )
     yield from loader
 
@@ -1550,7 +1903,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     traces_dir = args.traces_dir or (args.drive_root / "traces")
-    max_seq_len = int(cfg.get("data", {}).get("max_seq_len", 4096))
+    data_cfg = cfg.get("data", {})
+    max_seq_len = int(args.max_seq_len if args.max_seq_len is not None else data_cfg.get("max_seq_len", 8192))
+    teacher_max_model_len = max(
+        int(args.teacher_max_model_len if args.teacher_max_model_len is not None else data_cfg.get("teacher_max_model_len", 16384)),
+        max_seq_len,
+    )
+    window_mode = str(data_cfg.get("window_mode", "prefix_tail_50_50"))
     target_model_id = str(cfg.get("target_model", {}).get("model_name_or_path", "thinkingmachines/Inkling-2-Mini"))
 
     # Load trace dataset (for vllm_inline / vllm_chunked) or locate offline chunks
@@ -1574,21 +1933,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run_steps > 0:
         total_opt_steps = min(total_opt_steps, args.dry_run_steps)
 
+    # Split AdamW parameter groups (exact arXiv:2608.20530 recipe):
+    #   DFlash backbone: lr=6e-4, weight_decay=0.0
+    #   LiLiCorr scoring head (lilicorr.*): lr=1.5e-4, weight_decay=0.01
     opt_cfg = cfg.get("optimizer", {})
+    param_groups = build_optimizer_param_groups(
+        drafter,
+        backbone_lr=float(opt_cfg.get("lr", 6.0e-4)),
+        backbone_weight_decay=float(opt_cfg.get("weight_decay", 0.0)),
+        lilicorr_lr=float(opt_cfg.get("lilicorr_lr", 1.5e-4)),
+        lilicorr_weight_decay=float(opt_cfg.get("lilicorr_weight_decay", 0.01)),
+    )
     adamw_kwargs: dict[str, Any] = {
-        "lr": float(opt_cfg.get("lr", 4.0e-4)),
         "betas": tuple(opt_cfg.get("betas", [0.9, 0.95])),
         "eps": float(opt_cfg.get("eps", 1e-8)),
-        "weight_decay": float(opt_cfg.get("weight_decay", 0.01)),
     }
     if torch.cuda.is_available():
         try:
-            optimizer = torch.optim.AdamW(drafter.parameters(), fused=True, **adamw_kwargs)
-            LOGGER.info("Using fused CUDA AdamW optimizer (FP32 master weights).")
+            optimizer = torch.optim.AdamW(param_groups, fused=True, **adamw_kwargs)
+            LOGGER.info("Using fused CUDA AdamW optimizer (split param groups, FP32 master weights).")
         except (TypeError, RuntimeError):
-            optimizer = torch.optim.AdamW(drafter.parameters(), **adamw_kwargs)
+            optimizer = torch.optim.AdamW(param_groups, **adamw_kwargs)
     else:
-        optimizer = torch.optim.AdamW(drafter.parameters(), **adamw_kwargs)
+        optimizer = torch.optim.AdamW(param_groups, **adamw_kwargs)
 
     warmup_steps = max(1, int(total_opt_steps * float(opt_cfg.get("warmup_ratio", 0.04))))
     min_lr_ratio = float(opt_cfg.get("min_lr_ratio", 0.1))
@@ -1604,6 +1971,9 @@ def main(argv: list[str] | None = None) -> int:
     start_step = 0
     start_epoch = 0
     samples_seen = 0
+    resume_skip_batches = 0
+    resume_skip_samples = 0
+    resumed_from_ckpt = False
     if args.resume:
         latest = find_latest_checkpoint(drive_ckpt_root, local_ckpt_root)
         if latest is not None:
@@ -1617,13 +1987,42 @@ def main(argv: list[str] | None = None) -> int:
             optimizer.load_state_dict(state["optimizer"])
             if state.get("scheduler") is not None:
                 scheduler.load_state_dict(state["scheduler"])
-            start_step = int(state["global_step"])
-            start_epoch = int(state["epoch"])
-            samples_seen = int(state.get("samples_seen", 0))
+            json_state_path = latest / "trainer_state.json"
+            json_meta = (
+                json.loads(json_state_path.read_text(encoding="utf-8"))
+                if json_state_path.is_file()
+                else {}
+            )
+            start_step = int(json_meta.get("global_step", state["global_step"]))
+            start_epoch = int(json_meta.get("epoch", state["epoch"]))
+            samples_seen = int(json_meta.get("samples_seen", state.get("samples_seen", 0)))
+            resume_skip_samples = int(
+                json_meta.get("samples_seen_in_epoch", state.get("samples_seen_in_epoch", 0))
+            )
+            resume_skip_batches = int(
+                json_meta.get("batch_idx_in_epoch", state.get("batch_idx_in_epoch", 0))
+            )
             if state.get("rng_cpu") is not None:
                 torch.set_rng_state(state["rng_cpu"])
             if state.get("py_rng") is not None:
                 random.setstate(state["py_rng"])
+            resumed_from_ckpt = True
+            LOGGER.info(
+                "Resume state: step=%d, epoch=%d, samples_seen=%d, skip_batches_in_epoch=%d, skip_samples_in_epoch=%d",
+                start_step,
+                start_epoch,
+                samples_seen,
+                resume_skip_batches,
+                resume_skip_samples,
+            )
+
+    if args.init_from is not None and not resumed_from_ckpt:
+        load_init_weights_from_checkpoint(drafter, args.init_from, device=device)
+
+    use_grad_checkpoint = bool(args.grad_checkpoint or cfg.get("training", {}).get("grad_checkpoint", False))
+    if use_grad_checkpoint:
+        n_ckpt_layers = enable_dflash_gradient_checkpointing(drafter)
+        LOGGER.info("Enabled gradient checkpointing on %d DFlash layers (--grad-checkpoint).", n_ckpt_layers)
 
     if torch.cuda.is_available() and not args.no_compile_drafter and hasattr(torch, "compile"):
         try:
@@ -1638,7 +2037,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.teacher_mode == "vllm_inline":
         inline_teacher = VllmInkling2Teacher(
             model_id=target_model_id,
-            max_model_len=max_seq_len,
+            max_model_len=teacher_max_model_len,
+            max_num_batched_tokens=2048,
+            max_num_seqs=1,
             gpu_memory_utilization=args.teacher_gpu_mem_util,
             seed=seed,
         )
@@ -1654,11 +2055,16 @@ def main(argv: list[str] | None = None) -> int:
     drafter_cfg = cfg.get("drafter", {})
     block_size = int(drafter_cfg.get("dflash_block_size", DEFAULT_BLOCK_SIZE))
     mask_token_id = int(drafter_cfg.get("dflash_mask_token_id", DEFAULT_MASK_TOKEN_ID))
-    decay_factor = float(loss_cfg.get("dflash_loss_decay_factor", 7.0))
+    decay_factor = float(loss_cfg.get("dflash_loss_decay_factor", 4.0))
     w_ce = float(loss_cfg.get("dflash_lilicorr_w_ce", 0.125))
     w_margin = float(loss_cfg.get("dflash_lilicorr_w_margin", 0.125))
     w_pen = float(loss_cfg.get("dflash_lilicorr_w_pen", 0.25))
     margin_val = float(loss_cfg.get("dflash_lilicorr_margin", 2.0))
+    lm_head_chunk_blocks = int(
+        args.lm_head_chunk_blocks
+        if args.lm_head_chunk_blocks is not None
+        else loss_cfg.get("lm_head_chunk_blocks", 64)
+    )
     max_grad_norm = float(opt_cfg.get("max_grad_norm", 1.0))
     keep_latest = int(cfg.get("checkpointing", {}).get("limit", 2))
     watchdog = SoftStopWatchdog(max_hours=float(cfg.get("training", {}).get("soft_stop_hours", 20.0)))
@@ -1674,12 +2080,28 @@ def main(argv: list[str] | None = None) -> int:
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(device)
 
-    def _run_batch_stream(batch_iter, epoch_idx: int, shared_w: SharedTargetWeights) -> None:
+    def _run_batch_stream(
+        batch_iter,
+        epoch_idx: int,
+        shared_w: SharedTargetWeights,
+        skip_batches: int = 0,
+    ) -> int:
+        """Consume a batch stream, skipping `skip_batches` already-processed batches; returns remaining skips."""
         nonlocal global_step, samples_seen, tokens_processed, last_drive_sync_utc, soft_stopped
-        nonlocal micro_in_accum, accum_loss_t, step_tokens_t, last_metrics
+        nonlocal micro_in_accum, samples_in_accum, accum_loss_t, step_tokens_t, last_metrics
+        nonlocal batch_idx_in_epoch, samples_seen_in_epoch
 
+        remaining_skips = int(skip_batches)
         for batch in batch_iter:
+            if remaining_skips > 0:
+                remaining_skips -= 1
+                continue
+
             if preemption.preempted:
+                # Roll back cursor by unfinished grad-accum micro-batches so resume never drops or double-trains
+                safe_batch_idx = max(0, batch_idx_in_epoch - micro_in_accum)
+                safe_samples_in_epoch = max(0, samples_seen_in_epoch - samples_in_accum)
+                safe_samples_seen = max(0, samples_seen - samples_in_accum)
                 LOGGER.warning("Spot preemption signal (%s) received mid-step; flushing checkpoint.", preemption.received_signal)
                 save_draft_only_checkpoint(
                     drafter=drafter,
@@ -1687,10 +2109,12 @@ def main(argv: list[str] | None = None) -> int:
                     scheduler=scheduler,
                     global_step=global_step,
                     epoch=epoch_idx,
-                    samples_seen=samples_seen,
+                    samples_seen=safe_samples_seen,
                     local_ckpt_root=local_ckpt_root,
                     drive_ckpt_root=drive_ckpt_root,
                     keep_latest=keep_latest,
+                    samples_seen_in_epoch=safe_samples_in_epoch,
+                    batch_idx_in_epoch=safe_batch_idx,
                 )
                 (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
                     json.dumps(
@@ -1699,7 +2123,9 @@ def main(argv: list[str] | None = None) -> int:
                             "signal": preemption.received_signal,
                             "global_step": global_step,
                             "epoch": epoch_idx,
-                            "samples_seen": samples_seen,
+                            "samples_seen": safe_samples_seen,
+                            "samples_seen_in_epoch": safe_samples_in_epoch,
+                            "batch_idx_in_epoch": safe_batch_idx,
                             "elapsed_hours": watchdog.elapsed_hours(),
                         },
                         indent=2,
@@ -1707,7 +2133,7 @@ def main(argv: list[str] | None = None) -> int:
                     encoding="utf-8",
                 )
                 soft_stopped = True
-                return
+                return 0
 
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             attention_mask = batch["attention_mask"].to(device, non_blocking=True)
@@ -1721,9 +2147,19 @@ def main(argv: list[str] | None = None) -> int:
                 assert inline_teacher is not None
                 seq_lens = batch["seq_lens"].tolist()
                 hidden_rows = torch.zeros((bsz, seq_len, len(INKLING2_TAP_VISITS) * HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
-                for b_i, slen in enumerate(seq_lens):
-                    tok_list = input_ids[b_i, :slen].tolist()
-                    hidden_rows[b_i, :slen] = inline_teacher.extract_sequence(tok_list, out_device=device)
+                if "teacher_input_ids" in batch:
+                    t_ids = batch["teacher_input_ids"]
+                    t_lens = batch["teacher_seq_lens"].tolist()
+                    w_starts = batch["window_starts"].tolist()
+                    for b_i, (tlen, wstart, slen) in enumerate(zip(t_lens, w_starts, seq_lens)):
+                        tok_list = t_ids[b_i, :tlen].tolist()
+                        hidden_rows[b_i, :slen] = inline_teacher.extract_window(
+                            tok_list, window_start=wstart, window_end=wstart + slen, out_device=device
+                        )
+                else:
+                    for b_i, slen in enumerate(seq_lens):
+                        tok_list = input_ids[b_i, :slen].tolist()
+                        hidden_rows[b_i, :slen] = inline_teacher.extract_sequence(tok_list, out_device=device)
                 target_hidden = hidden_rows
 
             total_loss, last_metrics = compute_modelopt_lilicorr_loss(
@@ -1740,6 +2176,7 @@ def main(argv: list[str] | None = None) -> int:
                 w_margin=w_margin,
                 w_pen=w_pen,
                 margin=margin_val,
+                lm_head_chunk_blocks=lm_head_chunk_blocks,
             )
 
             loss_scaled = total_loss / float(args.grad_accum)
@@ -1747,7 +2184,10 @@ def main(argv: list[str] | None = None) -> int:
             accum_loss_t.add_(loss_scaled.detach().float())
             step_tokens_t.add_(attention_mask.sum())
             micro_in_accum += 1
+            samples_in_accum += bsz
             samples_seen += bsz
+            samples_seen_in_epoch += bsz
+            batch_idx_in_epoch += 1
 
             if micro_in_accum < args.grad_accum:
                 continue
@@ -1764,6 +2204,7 @@ def main(argv: list[str] | None = None) -> int:
             global_step += 1
             step_losses.append(accum_loss)
             micro_in_accum = 0
+            samples_in_accum = 0
             accum_loss_t.zero_()
             step_tokens_t.zero_()
 
@@ -1771,9 +2212,11 @@ def main(argv: list[str] | None = None) -> int:
             vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if torch.cuda.is_available() else 0.0
 
             if global_step % 5 == 0 or global_step == 1:
+                lrs = scheduler.get_last_lr()
+                lr_str = f"{lrs[0]:.2e}/{lrs[1]:.2e}" if len(lrs) > 1 else f"{lrs[0]:.2e}"
                 LOGGER.info(
                     "step=%d/%d loss=%.4f (orig=%.4f lili=%.4f) pref=%.2f (top1=%.2f ora=%.2f) "
-                    "grad=%.3f lr=%.2e tok/s=%.0f vram=%.2fGB",
+                    "grad=%.3f lr=%s tok/s=%.0f vram=%.2fGB",
                     global_step,
                     total_opt_steps,
                     step_losses[-1],
@@ -1783,7 +2226,7 @@ def main(argv: list[str] | None = None) -> int:
                     last_metrics.get("lilicorr_top1_prefix", 0.0),
                     last_metrics.get("lilicorr_oracle_prefix", 0.0),
                     grad_norm,
-                    scheduler.get_last_lr()[0],
+                    lr_str,
                     tokens_processed / elapsed_s,
                     vram_gb,
                 )
@@ -1812,7 +2255,7 @@ def main(argv: list[str] | None = None) -> int:
                     },
                 )
 
-            if args.dry_run_steps == 0 and global_step % args.ckpt_every == 0:
+            if args.ckpt_every > 0 and global_step % args.ckpt_every == 0:
                 save_draft_only_checkpoint(
                     drafter=drafter,
                     optimizer=optimizer,
@@ -1823,11 +2266,13 @@ def main(argv: list[str] | None = None) -> int:
                     local_ckpt_root=local_ckpt_root,
                     drive_ckpt_root=drive_ckpt_root,
                     keep_latest=keep_latest,
+                    samples_seen_in_epoch=samples_seen_in_epoch,
+                    batch_idx_in_epoch=batch_idx_in_epoch,
                 )
                 last_drive_sync_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
             if args.dry_run_steps > 0 and global_step >= args.dry_run_steps:
-                return
+                return 0
 
             if watchdog.should_stop() or preemption.preempted:
                 stop_tag = "preempted" if preemption.preempted else "soft_stopped"
@@ -1842,6 +2287,8 @@ def main(argv: list[str] | None = None) -> int:
                     local_ckpt_root=local_ckpt_root,
                     drive_ckpt_root=drive_ckpt_root,
                     keep_latest=keep_latest,
+                    samples_seen_in_epoch=samples_seen_in_epoch,
+                    batch_idx_in_epoch=batch_idx_in_epoch,
                 )
                 (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
                     json.dumps(
@@ -1850,6 +2297,8 @@ def main(argv: list[str] | None = None) -> int:
                             "global_step": global_step,
                             "epoch": epoch_idx,
                             "samples_seen": samples_seen,
+                            "samples_seen_in_epoch": samples_seen_in_epoch,
+                            "batch_idx_in_epoch": batch_idx_in_epoch,
                             "elapsed_hours": watchdog.elapsed_hours(),
                         },
                         indent=2,
@@ -1857,17 +2306,38 @@ def main(argv: list[str] | None = None) -> int:
                     encoding="utf-8",
                 )
                 soft_stopped = True
-                return
+                return 0
+        return remaining_skips
 
     try:
         drafter.train()
         optimizer.zero_grad(set_to_none=True)
         micro_in_accum = 0
+        samples_in_accum = 0
         accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         step_tokens_t = torch.zeros((), device=device, dtype=torch.int64)
         last_metrics: dict[str, float] = {}
+        batch_idx_in_epoch = 0
+        samples_seen_in_epoch = 0
 
         for epoch in range(start_epoch, args.epochs):
+            if epoch == start_epoch and resume_skip_batches > 0:
+                skip_this_epoch = resume_skip_batches
+                batch_idx_in_epoch = resume_skip_batches
+                samples_seen_in_epoch = resume_skip_samples
+                resume_skip_batches = 0
+                resume_skip_samples = 0
+                LOGGER.info(
+                    "Mid-epoch resume in epoch %d: skipping %d already-processed batches (%d samples).",
+                    epoch,
+                    skip_this_epoch,
+                    samples_seen_in_epoch,
+                )
+            else:
+                skip_this_epoch = 0
+                batch_idx_in_epoch = 0
+                samples_seen_in_epoch = 0
+
             if args.teacher_mode == "vllm_inline":
                 assert trace_dataset is not None and shared_weights is not None
                 _run_batch_stream(
@@ -1878,9 +2348,12 @@ def main(argv: list[str] | None = None) -> int:
                         epoch,
                         seed,
                         not args.no_length_bucket,
+                        window_mode=window_mode,
+                        teacher_max_model_len=teacher_max_model_len,
                     ),
                     epoch,
                     shared_weights,
+                    skip_batches=skip_this_epoch,
                 )
             elif args.teacher_mode == "offline_dir":
                 assert shared_weights is not None
@@ -1896,9 +2369,16 @@ def main(argv: list[str] | None = None) -> int:
                         ds,
                         batch_sampler=sampler,
                         num_workers=0,
-                        collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+                        collate_fn=lambda b, ep=epoch: collate_right_padded_batch(
+                            b,
+                            max_seq_len=max_seq_len,
+                            epoch=ep,
+                            seed=seed,
+                            window_mode=window_mode,
+                            teacher_max_model_len=teacher_max_model_len,
+                        ),
                     )
-                    _run_batch_stream(loader, epoch, shared_weights)
+                    skip_this_epoch = _run_batch_stream(loader, epoch, shared_weights, skip_batches=skip_this_epoch)
                     del samples, ds, loader
                     gc.collect()
                     if soft_stopped or (args.dry_run_steps > 0 and global_step >= args.dry_run_steps):
@@ -1917,15 +2397,22 @@ def main(argv: list[str] | None = None) -> int:
                     chunk_records = []
                     for i in sub_idx:
                         rec = trace_dataset[i]
-                        full_ids = (list(rec["prompt_token_ids"]) + list(rec["completion_token_ids"]))[:max_seq_len]
+                        full_ids = (list(rec["prompt_token_ids"]) + list(rec["completion_token_ids"]))[:teacher_max_model_len]
                         p_len = min(len(rec["prompt_token_ids"]), len(full_ids))
                         if len(full_ids) > p_len:
-                            chunk_records.append({"input_ids": full_ids, "prompt_len": p_len})
+                            chunk_records.append({"input_ids": full_ids, "prompt_len": p_len, "sample_idx": i})
+
+                    chunk_batches = math.ceil(len(chunk_records) / max(1, args.micro_batch_size))
+                    if skip_this_epoch >= chunk_batches:
+                        skip_this_epoch -= chunk_batches
+                        continue
 
                     chunk_path = args.hidden_dir / f"rolling_e{epoch}_c{c_idx:04d}.pt"
                     with VllmInkling2Teacher(
                         model_id=target_model_id,
-                        max_model_len=max_seq_len,
+                        max_model_len=teacher_max_model_len,
+                        max_num_batched_tokens=2048,
+                        max_num_seqs=1,
                         gpu_memory_utilization=0.55,
                         seed=seed,
                     ) as chunk_teacher:
@@ -1951,9 +2438,16 @@ def main(argv: list[str] | None = None) -> int:
                         ds,
                         batch_sampler=sampler,
                         num_workers=0,
-                        collate_fn=lambda b: collate_right_padded_batch(b, max_seq_len=max_seq_len),
+                        collate_fn=lambda b, ep=epoch: collate_right_padded_batch(
+                            b,
+                            max_seq_len=max_seq_len,
+                            epoch=ep,
+                            seed=seed,
+                            window_mode=window_mode,
+                            teacher_max_model_len=teacher_max_model_len,
+                        ),
                     )
-                    _run_batch_stream(loader, epoch, shared_weights)
+                    skip_this_epoch = _run_batch_stream(loader, epoch, shared_weights, skip_batches=skip_this_epoch)
                     del samples, ds, loader
                     chunk_path.unlink(missing_ok=True)
                     gc.collect()
@@ -1999,6 +2493,8 @@ def main(argv: list[str] | None = None) -> int:
                 local_ckpt_root=local_ckpt_root,
                 drive_ckpt_root=drive_ckpt_root,
                 keep_latest=keep_latest,
+                samples_seen_in_epoch=0,
+                batch_idx_in_epoch=0,
             )
             audit = export_bf16_drafter(drafter, cfg, LOCAL_WORK, drive_ckpt_root)
             write_heartbeat(
