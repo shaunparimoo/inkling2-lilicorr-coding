@@ -632,8 +632,174 @@ PY
       "$@"
     ;;
 
+  gate2-train-ab)
+    echo "=== Gate 2 Pre-flight 2-Min Training Speed A/B: Arm A (cb=64, dynamo=8) vs Arm B (cb=512, dynamo=64) ==="
+    DRYRUN_ROOT="${LILICORR_LOCAL_WORK}/gate2_train_ab"
+    rm -rf "${DRYRUN_ROOT}"
+    mkdir -p "${DRYRUN_ROOT}/arm_a/checkpoints" "${DRYRUN_ROOT}/arm_a/audits" "${DRYRUN_ROOT}/arm_a/work"
+    mkdir -p "${DRYRUN_ROOT}/arm_b/checkpoints" "${DRYRUN_ROOT}/arm_b/audits" "${DRYRUN_ROOT}/arm_b/work"
+
+    AB_TRACES_DIR="${EXP_ROOT}/traces"
+    if [[ ! -d "${AB_TRACES_DIR}" ]] || ! ls "${AB_TRACES_DIR}"/*.parquet >/dev/null 2>&1; then
+      AB_TRACES_DIR="${EXP_ROOT}/traces_pilot"
+    fi
+    echo "--- Using traces from ${AB_TRACES_DIR} (80 micro-batches/arm: grad_accum=16 x dry_run_steps=5) ---"
+
+    ARM_A_LOG="${DRYRUN_ROOT}/arm_a.log"
+    ARM_B_LOG="${DRYRUN_ROOT}/arm_b.log"
+
+    echo "--- [Gate 2 Train A/B Arm A] cb=64, dynamo_cache_limit=8 ---"
+    LILICORR_LOCAL_WORK="${DRYRUN_ROOT}/arm_a/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRYRUN_ROOT}/arm_a" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${AB_TRACES_DIR}" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --max-prompts 500 \
+      --epochs 1 \
+      --max-seq-len 8192 \
+      --num-anchors 512 \
+      --micro-batch-size 1 \
+      --grad-accum 16 \
+      --lm-head-chunk-blocks 64 \
+      --dynamo-cache-limit 8 \
+      --ckpt-every 0 \
+      --dry-run-steps 5 \
+      "$@" \
+      2>&1 | tee "${ARM_A_LOG}"
+
+    echo "--- [Gate 2 Train A/B Arm B] cb=512, dynamo_cache_limit=64 ---"
+    LILICORR_LOCAL_WORK="${DRYRUN_ROOT}/arm_b/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRYRUN_ROOT}/arm_b" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${AB_TRACES_DIR}" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --max-prompts 500 \
+      --epochs 1 \
+      --max-seq-len 8192 \
+      --num-anchors 512 \
+      --micro-batch-size 1 \
+      --grad-accum 16 \
+      --lm-head-chunk-blocks 512 \
+      --dynamo-cache-limit 64 \
+      --ckpt-every 0 \
+      --dry-run-steps 5 \
+      "$@" \
+      2>&1 | tee "${ARM_B_LOG}"
+
+    python3 - "${ARM_A_LOG}" "${ARM_B_LOG}" "${EXP_ROOT}/audits/gate2_train_speed_ab.json" <<'PY'
+import json, math, re, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+arm_a_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
+arm_b_text = Path(sys.argv[2]).read_text(encoding="utf-8", errors="ignore")
+out_path = Path(sys.argv[3])
+
+def _extract_last_g42(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    search_end = len(text)
+    while True:
+        idx = text.rfind('"gate"', 0, search_end)
+        if idx == -1:
+            raise RuntimeError("Could not locate Gate G4.2 JSON report in train_lilicorr.py log.")
+        start = text.rfind("{", 0, idx)
+        if start == -1:
+            raise RuntimeError("Malformed JSON around 'gate' in train_lilicorr.py log.")
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict) and obj.get("gate") == "G4.2":
+                return obj
+        except json.JSONDecodeError:
+            pass
+        search_end = idx
+
+def _parse_step_tok_s(text: str) -> list[dict]:
+    rows = []
+    pattern = re.compile(
+        r"step=(\d+)/\d+\s+loss=([0-9.eE+-]+).*?grad=([0-9.eE+-]+).*?tok/s=([0-9.]+)\s+vram=([0-9.]+)GB"
+    )
+    for m in pattern.finditer(text):
+        rows.append(
+            {
+                "step": int(m.group(1)),
+                "loss": float(m.group(2)),
+                "grad_norm": float(m.group(3)),
+                "tok_per_sec": float(m.group(4)),
+                "vram_gb": float(m.group(5)),
+            }
+        )
+    return rows
+
+rep_a = _extract_last_g42(arm_a_text)
+rep_b = _extract_last_g42(arm_b_text)
+steps_a = _parse_step_tok_s(arm_a_text)
+steps_b = _parse_step_tok_s(arm_b_text)
+
+tps_a = steps_a[-1]["tok_per_sec"] if steps_a else 0.0
+tps_b = steps_b[-1]["tok_per_sec"] if steps_b else 0.0
+speedup = round(tps_b / tps_a, 4) if tps_a > 0 else 0.0
+
+vram_a = float(rep_a.get("peak_vram_gb", 0.0))
+vram_b = float(rep_b.get("peak_vram_gb", 0.0))
+loss_a = float(rep_a.get("last_5_avg_loss", float("nan")))
+loss_b = float(rep_b.get("last_5_avg_loss", float("nan")))
+loss_abs_diff = abs(loss_b - loss_a)
+
+recompile_a = arm_a_text.lower().count("recompile_limit")
+recompile_b = arm_b_text.lower().count("recompile_limit")
+
+checks = {
+    "vram_b_under_70gb": vram_b < 70.0,
+    "vram_a_under_70gb": vram_a < 70.0,
+    "finite_losses": math.isfinite(loss_a) and math.isfinite(loss_b),
+    "loss_parity_lt_1e3": math.isfinite(loss_abs_diff) and loss_abs_diff < 1e-3,
+    "zero_recompile_limit_arm_b": recompile_b == 0,
+}
+passed = all(checks.values())
+
+summary = {
+    "gate": "Gate2_Train_Speed_AB",
+    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    "protocol": {
+        "micro_batch_size": 1,
+        "grad_accum": 16,
+        "dry_run_steps": 5,
+        "micro_batches_per_arm": 80,
+    },
+    "arm_a": {
+        "lm_head_chunk_blocks": 64,
+        "dynamo_cache_limit": 8,
+        "tok_per_sec": tps_a,
+        "peak_vram_gb": vram_a,
+        "last_5_avg_loss": loss_a,
+        "recompile_limit_warnings": recompile_a,
+        "steps": steps_a,
+    },
+    "arm_b": {
+        "lm_head_chunk_blocks": 512,
+        "dynamo_cache_limit": 64,
+        "tok_per_sec": tps_b,
+        "peak_vram_gb": vram_b,
+        "last_5_avg_loss": loss_b,
+        "recompile_limit_warnings": recompile_b,
+        "steps": steps_b,
+    },
+    "loss_abs_diff": round(loss_abs_diff, 8) if math.isfinite(loss_abs_diff) else None,
+    "speedup_b_vs_a": speedup,
+    "checks": checks,
+    "passed": passed,
+}
+out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+print(json.dumps(summary, indent=2))
+if not passed:
+    raise RuntimeError(f"Gate 2 Train Speed A/B FAILED checks: {checks}")
+PY
+    rm -rf "${DRYRUN_ROOT}"
+    echo "=== Gate 2 Pre-flight 2-Min Training Speed A/B PASSED ==="
+    ;;
+
   train-25k)
-    echo "=== Gate 2: 25K x 4 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}, max_seq_len=8192, anchors=512, GBS=64) ==="
+    echo "=== Gate 2: 25K x 4 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}, max_seq_len=8192, anchors=512, cb=512, dynamo=64, GBS=64) ==="
     python3 src/train_lilicorr.py \
       --drive-root "${EXP_ROOT}" \
       --config configs/lilicorr_inkling2_mini.yaml \
@@ -644,6 +810,8 @@ PY
       --micro-batch-size 1 \
       --grad-accum 64 \
       --num-anchors 512 \
+      --lm-head-chunk-blocks 512 \
+      --dynamo-cache-limit 64 \
       --max-seq-len 8192 \
       --ckpt-every 100 \
       --resume \
@@ -693,7 +861,8 @@ Commands (all write RC=<exit_code> to DONE_FLAG on EXIT):
   train-5k          Train 5K x 3 ep LiLiCorr drafter on RTX PRO 6000 (Gate 1: max_seq_len=8192, anchors=512, GBS=64)
   traces-25k        Generate 25K traces (Gate 2)
   extract-25k       Extract Option C NVFP4 hidden-state chunks for 25K traces
-  train-25k         Train 25K x 4 ep LiLiCorr drafter on RTX PRO 6000 (Gate 2: max_seq_len=8192, anchors=512, GBS=64)
+  gate2-train-ab    Run ~2-min pre-train-25k speed A/B (cb=64/dynamo=8 vs cb=512/dynamo=64, 80 micro-batches/arm)
+  train-25k         Train 25K x 4 ep LiLiCorr drafter on RTX PRO 6000 (Gate 2: max_seq_len=8192, anchors=512, cb=512, dynamo=64, GBS=64)
   traces-71k        Generate full ~78.9K (90/10) traces (Gate 3)
   offline-verify    Run 30-prompt offline verification harness (Gate G5.1; alias: verify)
   stage5-runc       Apply vLLM LiLiCorr patch & run Stage 5 Run C benchmark

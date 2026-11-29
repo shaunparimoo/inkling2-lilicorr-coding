@@ -114,7 +114,7 @@ loss:
   hinge_loss: true
   hinge_margin: 2.0
   chunk_size: 1024                   # Chunked lm_head + FP32 soft-cap + KL (< 2 GB peak logit VRAM)
-  lm_head_chunk_blocks: 64           # 64 anchor blocks/chunk (64*7=448 tokens/chunk)
+  lm_head_chunk_blocks: 512          # 512 anchor blocks/chunk (eliminates 2nd fwd pass at num_anchors=512; ~42-45 GiB VRAM with log_softmax reuse)
   anchor_positions_per_seq: 512      # Matches NVIDIA ModelOpt dflash.yaml (512 anchors/seq)
   mask_prompt_tokens: true           # Loss masked to -100 on user/system prompt tokens
   unmask_reasoning_tokens: true      # Keep <|content_thinking|>, <|content_text|>, <|end_message|> unmasked

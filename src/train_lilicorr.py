@@ -1343,15 +1343,16 @@ def compute_modelopt_lilicorr_loss(
     margin: float = 2.0,
     soft_cap: float = LOGIT_SOFT_CAP,
     unpadded_vocab_size: int = UNPADDED_VOCAB_SIZE,
-    lm_head_chunk_blocks: int = 64,
+    lm_head_chunk_blocks: int = 512,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact ModelOpt `HFLiLiCorrModel` training step with Inkling-2-Mini FP32 soft-cap-before-mask.
 
-    Chunks `lm_head` + FP32 soft-cap-before-mask + CE + candidate top-k across anchor blocks
-    (`lm_head_chunk_blocks=64`, i.e., `64 * 7 = 448` predicted slot tokens per chunk) using
-    activation checkpointing so peak logit VRAM stays `< 2 GiB` even at `num_anchors=512`,
-    while remaining mathematically identical to unchunked computation.
+    Chunks `lm_head` + FP32 soft-cap-before-mask + single `F.log_softmax` (reused for NLL
+    and candidate top-k log-probs) across anchor blocks (`lm_head_chunk_blocks=512`
+    eliminates redundant checkpoint recompute at `num_anchors=512` while smaller values
+    enable activation checkpointing automatically), remaining mathematically identical to
+    unchunked computation.
 
     Uses `base_hidden = target_hidden[..., -HIDDEN_SIZE:]` (visit 48 post-final-RMSNorm)
     to compute candidate-only teacher logits for the distractor penalty `L_pen` without
@@ -1446,17 +1447,16 @@ def compute_modelopt_lilicorr_loss(
             raw_chunk, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size
         )
         logits_chunk = soft_chunk[..., :valid_vocab]  # [B, C, num_slots, valid_vocab], FP32
-        ce_chunk = F.cross_entropy(
-            logits_chunk.reshape(-1, valid_vocab),
+        log_probs_chunk = F.log_softmax(logits_chunk, dim=-1)
+        ce_chunk = F.nll_loss(
+            log_probs_chunk.reshape(-1, valid_vocab),
             t_chunk.reshape(-1),
             reduction="none",
         )
         ce_sum_chunk = (ce_chunk * w_chunk.reshape(-1)).sum()
         with torch.no_grad():
-            _, cand_ids_chunk = torch.topk(logits_chunk.detach(), k=topk, dim=-1)
-        cand_logits_chunk = torch.gather(logits_chunk, -1, cand_ids_chunk)
-        log_denom_chunk = torch.logsumexp(logits_chunk, dim=-1, keepdim=True)
-        cand_lp_chunk = cand_logits_chunk - log_denom_chunk
+            _, cand_ids_chunk = torch.topk(log_probs_chunk.detach(), k=topk, dim=-1)
+        cand_lp_chunk = torch.gather(log_probs_chunk, -1, cand_ids_chunk)
         return ce_sum_chunk, cand_ids_chunk, cand_lp_chunk
 
     chunk_size = int(lm_head_chunk_blocks) if lm_head_chunk_blocks and lm_head_chunk_blocks > 0 else n_blocks
@@ -1755,6 +1755,36 @@ def export_bf16_drafter(
 # ---------------------------------------------------------------------------
 
 
+def resolve_lm_head_chunk_blocks(
+    cli_val: int | None,
+    cfg: dict[str, Any] | None = None,
+    default: int = 512,
+) -> int:
+    """Resolve `lm_head_chunk_blocks` with CLI > YAML `loss.lm_head_chunk_blocks` > default (512)."""
+    if cli_val is not None:
+        return int(cli_val)
+    yaml_val = (cfg or {}).get("loss", {}).get("lm_head_chunk_blocks")
+    if yaml_val is not None:
+        return int(yaml_val)
+    return int(default)
+
+
+def configure_dynamo_cache_limits(
+    cache_size_limit: int = 64,
+    accumulated_limit: int | None = None,
+) -> tuple[int, int]:
+    """Raise `torch._dynamo` cache limits before `torch.compile(dynamic=True)` to avoid recompile fallbacks."""
+    limit = max(8, int(cache_size_limit))
+    accum = max(64, int(accumulated_limit) if accumulated_limit is not None else limit * 2)
+    dynamo = getattr(torch, "_dynamo", None)
+    dynamo_cfg = getattr(dynamo, "config", None)
+    if dynamo_cfg is not None:
+        dynamo_cfg.cache_size_limit = limit
+        if hasattr(dynamo_cfg, "accumulated_cache_size_limit"):
+            dynamo_cfg.accumulated_cache_size_limit = accum
+    return limit, accum
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stage 4: Option C vLLM NVFP4 Teacher + ModelOpt LiLiCorr Trainer")
     parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT)
@@ -1795,8 +1825,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--lm-head-chunk-blocks",
         type=int,
+        default=None,
+        help="Anchor blocks per lm_head+softcap+log_softmax chunk (default: YAML loss.lm_head_chunk_blocks or 512).",
+    )
+    parser.add_argument(
+        "--dynamo-cache-limit",
+        type=int,
         default=64,
-        help="Anchor blocks per lm_head+softcap+CE chunk (64*7=448 tokens/chunk -> <2 GiB peak logit VRAM).",
+        help="torch._dynamo.config.cache_size_limit when torch.compile is enabled (accumulated limit = max(64, 2x)).",
     )
     parser.add_argument("--ckpt-every", type=int, default=50)
     parser.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
@@ -2033,8 +2069,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if torch.cuda.is_available() and not args.no_compile_drafter and hasattr(torch, "compile"):
         try:
+            cache_limit, accum_limit = configure_dynamo_cache_limits(args.dynamo_cache_limit)
             drafter = torch.compile(drafter, dynamic=True)
-            LOGGER.info("Compiled LiLiCorr drafter with torch.compile(dynamic=True).")
+            LOGGER.info(
+                "Compiled LiLiCorr drafter with torch.compile(dynamic=True) "
+                "(dynamo cache_size_limit=%d, accumulated_cache_size_limit=%d).",
+                cache_limit,
+                accum_limit,
+            )
         except Exception as exc:
             LOGGER.warning("torch.compile(drafter) unavailable (%s); continuing eager.", exc)
 
@@ -2067,11 +2109,7 @@ def main(argv: list[str] | None = None) -> int:
     w_margin = float(loss_cfg.get("dflash_lilicorr_w_margin", 0.125))
     w_pen = float(loss_cfg.get("dflash_lilicorr_w_pen", 0.25))
     margin_val = float(loss_cfg.get("dflash_lilicorr_margin", 2.0))
-    lm_head_chunk_blocks = int(
-        args.lm_head_chunk_blocks
-        if args.lm_head_chunk_blocks is not None
-        else loss_cfg.get("lm_head_chunk_blocks", 64)
-    )
+    lm_head_chunk_blocks = resolve_lm_head_chunk_blocks(args.lm_head_chunk_blocks, cfg)
     max_grad_norm = float(opt_cfg.get("max_grad_norm", 1.0))
     keep_latest = int(cfg.get("checkpointing", {}).get("limit", 2))
     watchdog = SoftStopWatchdog(max_hours=float(cfg.get("training", {}).get("soft_stop_hours", 20.0)))

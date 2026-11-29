@@ -270,7 +270,7 @@ def test_yaml_stage4a_recipe_contract() -> None:
     assert cfg["data"]["teacher_max_model_len"] == 16384
     assert cfg["data"]["window_mode"] == "prefix_tail_50_50"
     assert cfg["loss"]["anchor_positions_per_seq"] == 512
-    assert cfg["loss"]["lm_head_chunk_blocks"] == 64
+    assert cfg["loss"]["lm_head_chunk_blocks"] == 512
     assert cfg["optimizer"]["lr"] == pytest.approx(6.0e-4)
     assert cfg["optimizer"]["weight_decay"] == pytest.approx(0.0)
     assert cfg["optimizer"]["lilicorr_lr"] == pytest.approx(1.5e-4)
@@ -291,6 +291,40 @@ def test_nebius_run_gate05_script_contracts() -> None:
     assert "--epochs 3" in text
     assert "--traces-subdir traces_gate05_ar" in text
     assert "--traces-subdir traces_gate05_dspark" in text
+
+
+def test_nebius_run_gate2_train_speedup_and_ab_contracts() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    script_text = (repo_root / "scripts" / "nebius_run.sh").read_text(encoding="utf-8")
+
+    # train-25k must lock Lever 1 (cb=512), Lever 2 OFF (B=1, grad_accum=64), Lever 3 (dynamo=64)
+    train25k_block = script_text.split("  train-25k)", 1)[1].split("    ;;", 1)[0]
+    assert "--lm-head-chunk-blocks 512" in train25k_block
+    assert "--dynamo-cache-limit 64" in train25k_block
+    assert "--micro-batch-size 1" in train25k_block
+    assert "--grad-accum 64" in train25k_block
+
+    # gate2-train-ab subcommand + help entry
+    assert "  gate2-train-ab)" in script_text
+    ab_block = script_text.split("  gate2-train-ab)", 1)[1].split("    ;;", 1)[0]
+    assert 'DRYRUN_ROOT="${LILICORR_LOCAL_WORK}/gate2_train_ab"' in ab_block
+    assert "--lm-head-chunk-blocks 64" in ab_block
+    assert "--dynamo-cache-limit 8" in ab_block
+    assert "--lm-head-chunk-blocks 512" in ab_block
+    assert "--dynamo-cache-limit 64" in ab_block
+    assert "--grad-accum 16" in ab_block
+    assert "--dry-run-steps 5" in ab_block
+    assert "gate2_train_speed_ab.json" in ab_block
+    assert "gate2-train-ab    Run ~2-min pre-train-25k speed A/B" in script_text
+
+    # Trainer source contracts (non-torch check so local CI always verifies them)
+    trainer_text = (repo_root / "src" / "train_lilicorr.py").read_text(encoding="utf-8")
+    assert "def resolve_lm_head_chunk_blocks(" in trainer_text
+    assert "def configure_dynamo_cache_limits(" in trainer_text
+    assert '"--dynamo-cache-limit"' in trainer_text
+    assert "F.log_softmax(logits_chunk, dim=-1)" in trainer_text
+    assert "F.nll_loss(" in trainer_text
+    assert "pad_to_multiple_of: int = DEFAULT_BLOCK_SIZE" in trainer_text
 
 
 # ---------------------------------------------------------------------------
@@ -507,3 +541,166 @@ def test_split_adamw_param_groups_and_grad_ckpt_and_resume_helpers(tmp_path: Pat
 
     # skip_resumed_batches
     assert list(skip_resumed_batches(range(10), 4)) == [4, 5, 6, 7, 8, 9]
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed in local test environment")
+def test_resolve_lm_head_chunk_blocks_precedence_and_dynamo_limits() -> None:
+    from src.train_lilicorr import (
+        configure_dynamo_cache_limits,
+        parse_args,
+        resolve_lm_head_chunk_blocks,
+    )
+
+    # CLI > YAML > default (512)
+    assert resolve_lm_head_chunk_blocks(256, {"loss": {"lm_head_chunk_blocks": 128}}) == 256
+    assert resolve_lm_head_chunk_blocks(0, {"loss": {"lm_head_chunk_blocks": 128}}) == 0
+    assert resolve_lm_head_chunk_blocks(None, {"loss": {"lm_head_chunk_blocks": 128}}) == 128
+    assert resolve_lm_head_chunk_blocks(None, {"loss": {}}) == 512
+    assert resolve_lm_head_chunk_blocks(None, None) == 512
+
+    parsed_default = parse_args([])
+    assert parsed_default.lm_head_chunk_blocks is None
+    assert parsed_default.dynamo_cache_limit == 64
+
+    # Dynamo cache limits helper
+    dynamo_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+    prev_limit = getattr(dynamo_cfg, "cache_size_limit", None)
+    prev_accum = getattr(dynamo_cfg, "accumulated_cache_size_limit", None)
+    try:
+        lim, acc = configure_dynamo_cache_limits(64)
+        assert (lim, acc) == (64, 128)
+        if dynamo_cfg is not None:
+            assert dynamo_cfg.cache_size_limit == 64
+            if hasattr(dynamo_cfg, "accumulated_cache_size_limit"):
+                assert dynamo_cfg.accumulated_cache_size_limit == 128
+    finally:
+        if dynamo_cfg is not None:
+            if prev_limit is not None:
+                dynamo_cfg.cache_size_limit = prev_limit
+            if prev_accum is not None and hasattr(dynamo_cfg, "accumulated_cache_size_limit"):
+                dynamo_cfg.accumulated_cache_size_limit = prev_accum
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed in local test environment")
+def test_gate2_chunk_blocks_64_vs_512_and_single_log_softmax_parity() -> None:
+    import torch.nn.functional as F
+
+    from src.extract_hidden_states import SharedTargetWeights
+    from src.train_lilicorr import (
+        StandaloneLiLiCorrModule,
+        build_dflash_qwen3_config,
+        compute_modelopt_lilicorr_loss,
+    )
+
+    # 1. Exact parity between single log_softmax reuse and reference F.cross_entropy + logsumexp
+    torch.manual_seed(42)
+    logits_ref = torch.randn(1, 8, 7, 120, requires_grad=True)
+    logits_new = logits_ref.detach().clone().requires_grad_(True)
+    targets = torch.randint(0, 120, (1, 8, 7))
+    weights = torch.rand(1, 8, 7)
+    topk = 4
+
+    ce_ref = F.cross_entropy(logits_ref.reshape(-1, 120), targets.reshape(-1), reduction="none")
+    ce_sum_ref = (ce_ref * weights.reshape(-1)).sum()
+    with torch.no_grad():
+        _, cids_ref = torch.topk(logits_ref.detach(), k=topk, dim=-1)
+    cand_lp_ref = torch.gather(logits_ref, -1, cids_ref) - torch.logsumexp(logits_ref, dim=-1, keepdim=True)
+    loss_ref = ce_sum_ref + cand_lp_ref.sum()
+    loss_ref.backward()
+
+    log_probs = F.log_softmax(logits_new, dim=-1)
+    ce_new = F.nll_loss(log_probs.reshape(-1, 120), targets.reshape(-1), reduction="none")
+    ce_sum_new = (ce_new * weights.reshape(-1)).sum()
+    with torch.no_grad():
+        _, cids_new = torch.topk(log_probs.detach(), k=topk, dim=-1)
+    cand_lp_new = torch.gather(log_probs, -1, cids_new)
+    loss_new = ce_sum_new + cand_lp_new.sum()
+    loss_new.backward()
+
+    assert torch.equal(cids_ref, cids_new)
+    assert torch.allclose(ce_sum_ref, ce_sum_new, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(cand_lp_ref, cand_lp_new, atol=1e-5, rtol=1e-5)
+    assert logits_ref.grad is not None and logits_new.grad is not None
+    assert torch.allclose(logits_ref.grad, logits_new.grad, atol=1e-4, rtol=1e-4)
+
+    # 2. End-to-end chunk_blocks=64 (checkpointed) vs chunk_blocks=512 (unchunked) on n_blocks=72
+    cfg = {
+        "target_model": {
+            "hidden_size": 32,
+            "vocab_size": 128,
+            "unpadded_vocab_size": 120,
+            "target_layer_ids": [5, 23, 41, 48],
+            "final_logit_softcapping": 30.0,
+        },
+        "drafter": {
+            "num_draft_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 64,
+            "dflash_block_size": 8,
+            "dflash_mask_token_id": 119,
+            "dflash_architecture_config": {
+                "projector_type": "lilicorr",
+                "lilicorr_candidate_topk": 4,
+                "lilicorr_hidden_size": 32,
+                "lilicorr_factor_dim": 16,
+                "lilicorr_num_layers": 1,
+                "lilicorr_num_heads": 4,
+                "lilicorr_mlp_ratio": 2.0,
+                "lilicorr_logit_scale": 8.0,
+                "lilicorr_vector_eps": 1e-4,
+            },
+        },
+    }
+    torch.manual_seed(321)
+    dflash_cfg = build_dflash_qwen3_config(cfg)
+    drafter_64 = StandaloneLiLiCorrModule(dflash_cfg)
+    drafter_512 = StandaloneLiLiCorrModule(dflash_cfg)
+    drafter_512.load_state_dict(drafter_64.state_dict())
+
+    shared = SharedTargetWeights(
+        embed_tokens_weight=torch.randn(128, 32) * 0.1,
+        embed_norm_weight=torch.ones(32),
+        lm_head_weight=torch.randn(128, 32) * 0.1,
+    )
+    input_ids = torch.randint(0, 118, (1, 96))
+    assistant_mask = torch.zeros((1, 96), dtype=torch.bool)
+    assistant_mask[:, 8:] = True
+    target_hidden = torch.randn(1, 96, 4 * 32) * 0.1
+
+    loss_64, _ = compute_modelopt_lilicorr_loss(
+        drafter=drafter_64,
+        shared_weights=shared,
+        input_ids=input_ids,
+        assistant_mask=assistant_mask,
+        target_hidden=target_hidden,
+        block_size=8,
+        mask_token_id=119,
+        num_anchors=72,
+        unpadded_vocab_size=120,
+        lm_head_chunk_blocks=64,
+        generator=torch.Generator().manual_seed(99),
+    )
+    loss_64.backward()
+
+    loss_512, _ = compute_modelopt_lilicorr_loss(
+        drafter=drafter_512,
+        shared_weights=shared,
+        input_ids=input_ids,
+        assistant_mask=assistant_mask,
+        target_hidden=target_hidden,
+        block_size=8,
+        mask_token_id=119,
+        num_anchors=72,
+        unpadded_vocab_size=120,
+        lm_head_chunk_blocks=512,
+        generator=torch.Generator().manual_seed(99),
+    )
+    loss_512.backward()
+
+    assert torch.allclose(loss_64, loss_512, atol=1e-5, rtol=1e-5)
+    for (n64, p64), (n512, p512) in zip(drafter_64.named_parameters(), drafter_512.named_parameters()):
+        assert n64 == n512
+        assert p64.grad is not None and p512.grad is not None
+        assert torch.allclose(p64.grad, p512.grad, atol=1e-4, rtol=1e-4), f"Grad mismatch on {n64}"
