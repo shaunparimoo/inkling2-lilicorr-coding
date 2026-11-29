@@ -48,7 +48,7 @@ def check_metadata_parity(
     meta_b: dict[str, Any],
     meta_c: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Enforce Gate G5.3 strict same-SKU hardware lock across Runs A, B, and C."""
+    """Enforce Gate G5.3 strict same-SKU hardware and serving-config parity across Runs A, B, and C."""
     arms = {"run_a": meta_a, "run_b": meta_b}
     if meta_c is not None:
         arms["run_c"] = meta_c
@@ -69,11 +69,37 @@ def check_metadata_parity(
     if not same_effort:
         issues.append(f"reasoning_effort mismatch across arms: {reasoning_efforts}")
 
+    # Additional serving/benchmark parity fields (gracefully skip if absent in older artifacts,
+    # fail loudly on any mismatch whenever present across >= 2 arms).
+    optional_parity_fields: tuple[tuple[str, Callable[[Any], Any]], ...] = (
+        ("cudagraph_mode", str),
+        ("max_tokens", int),
+        ("max_model_len", int),
+        ("max_num_batched_tokens", int),
+        ("gpu_memory_utilization", lambda x: round(float(x), 4)),
+        ("concurrency", int),
+        ("seed", int),
+    )
+    checked_fields: dict[str, dict[str, Any]] = {}
+    for field_name, norm_fn in optional_parity_fields:
+        present: dict[str, Any] = {}
+        for arm_name, meta in arms.items():
+            if field_name in meta and meta[field_name] is not None:
+                try:
+                    present[arm_name] = norm_fn(meta[field_name])
+                except (TypeError, ValueError):
+                    present[arm_name] = str(meta[field_name])
+        if len(present) >= 2:
+            checked_fields[field_name] = present
+            if len(set(present.values())) > 1:
+                issues.append(f"{field_name} mismatch across arms: {present}")
+
     return {
-        "passed": same_gpu and same_cc and same_effort,
+        "passed": len(issues) == 0,
         "gpu_names": gpu_names,
         "compute_capabilities": compute_caps,
         "reasoning_efforts": reasoning_efforts,
+        "checked_fields": checked_fields,
         "issues": issues,
     }
 

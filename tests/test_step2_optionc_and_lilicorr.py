@@ -467,23 +467,50 @@ def test_vllm_lilicorr_patch_v1_to_v2_auto_upgrade(tmp_path: Path) -> None:
 
 
 def test_benchmark_vllm_command_builders() -> None:
-    from src.benchmark_vllm import DEFAULT_CUDAGRAPH_MODE, build_vllm_serve_command
+    from src.benchmark_vllm import (
+        DEFAULT_CUDAGRAPH_MODE,
+        DEFAULT_GPU_MEMORY_UTILIZATION,
+        DEFAULT_MAX_MODEL_LEN,
+        DEFAULT_MAX_NUM_BATCHED_TOKENS,
+        DEFAULT_MAX_TOKENS,
+        build_vllm_serve_command,
+        parse_args as parse_bench_args,
+    )
 
     assert DEFAULT_CUDAGRAPH_MODE == "FULL_AND_PIECEWISE"
+    assert DEFAULT_MAX_MODEL_LEN == 16384
+    assert DEFAULT_MAX_NUM_BATCHED_TOKENS == 2048
+    assert DEFAULT_GPU_MEMORY_UTILIZATION == pytest.approx(0.90)
+    assert DEFAULT_MAX_TOKENS == 12288
+
+    cli_defaults = parse_bench_args(["--arm", "run_a_ar"])
+    assert cli_defaults.max_model_len == 16384
+    assert cli_defaults.max_num_batched_tokens == 2048
+    assert cli_defaults.gpu_memory_utilization == pytest.approx(0.90)
+    assert cli_defaults.max_tokens == 12288
+    assert cli_defaults.max_tasks_per_suite == 200
+    assert cli_defaults.manage_server is False
+
+    def _assert_common_flags(cmd: list[str]) -> None:
+        assert cmd[:3] == ["vllm", "serve", "thinkingmachines/Inkling-2-Mini"]
+        assert cmd[cmd.index("--max-model-len") + 1] == "16384"
+        assert cmd[cmd.index("--max-num-batched-tokens") + 1] == "2048"
+        assert float(cmd[cmd.index("--gpu-memory-utilization") + 1]) == pytest.approx(0.90)
+        comp = json.loads(cmd[cmd.index("--compilation-config") + 1])
+        assert comp == {"cudagraph_mode": "FULL_AND_PIECEWISE"}
 
     # Run A (AR)
     cmd_a = build_vllm_serve_command(arm="run_a_ar")
-    assert cmd_a[:3] == ["vllm", "serve", "thinkingmachines/Inkling-2-Mini"]
-    assert "--compilation-config" in cmd_a
-    comp_a = json.loads(cmd_a[cmd_a.index("--compilation-config") + 1])
-    assert comp_a == {"cudagraph_mode": "FULL_AND_PIECEWISE"}
+    _assert_common_flags(cmd_a)
     assert "--speculative-config" not in cmd_a
 
     # Run B (Bundled DSpark)
     cmd_b = build_vllm_serve_command(arm="run_b_dspark", num_speculative_tokens=7)
+    _assert_common_flags(cmd_b)
     spec_b = json.loads(cmd_b[cmd_b.index("--speculative-config") + 1])
     assert spec_b["method"] == "dspark"
     assert spec_b["num_speculative_tokens"] == 7
+    assert spec_b["draft_sample_method"] == "probabilistic"
     assert spec_b["enable_adaptive_verification"] is False
 
     # Run C (Custom LiLiCorr) across k in {3, 5, 7}
@@ -493,13 +520,13 @@ def test_benchmark_vllm_command_builders() -> None:
             num_speculative_tokens=k,
             draft_model="/mnt/exp/checkpoints/final_lilicorr_export",
         )
-        comp_c = json.loads(cmd_c[cmd_c.index("--compilation-config") + 1])
-        assert comp_c == {"cudagraph_mode": "FULL_AND_PIECEWISE"}
+        _assert_common_flags(cmd_c)
         spec_c = json.loads(cmd_c[cmd_c.index("--speculative-config") + 1])
         assert spec_c == {
             "method": "lilicorr",
             "model": "/mnt/exp/checkpoints/final_lilicorr_export",
             "num_speculative_tokens": k,
+            "draft_sample_method": "probabilistic",
         }
 
     # Invalid k and missing draft_model must raise ValueError

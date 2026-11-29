@@ -384,6 +384,168 @@ def test_check_metadata_parity_pass_and_fail() -> None:
     assert any("GPU SKU mismatch" in msg for msg in res_bad["issues"])
 
 
+def test_check_metadata_parity_serving_config_fields() -> None:
+    base = {
+        "gpu_name": "NVIDIA RTX PRO 6000",
+        "compute_capability": "12.0",
+        "reasoning_effort": "high",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "max_tokens": 12288,
+        "max_model_len": 16384,
+        "max_num_batched_tokens": 2048,
+        "gpu_memory_utilization": 0.90,
+        "concurrency": 1,
+        "seed": 42,
+    }
+    assert check_metadata_parity(base, dict(base), dict(base))["passed"] is True
+
+    for field, bad_val in [
+        ("cudagraph_mode", "PIECEWISE"),
+        ("max_tokens", 6144),
+        ("max_model_len", 8192),
+        ("max_num_batched_tokens", 4096),
+        ("gpu_memory_utilization", 0.85),
+        ("concurrency", 4),
+        ("seed", 99),
+    ]:
+        bad = {**base, field: bad_val}
+        res = check_metadata_parity(base, dict(base), bad)
+        assert res["passed"] is False, f"Expected mismatch failure for {field}"
+        assert any(field in msg for msg in res["issues"])
+
+
+def test_load_suite_tasks_fails_loudly_when_missing_non_smoke(tmp_path: Path) -> None:
+    import json
+    from src.benchmark_vllm import load_suite_tasks
+
+    # Missing datasets must raise RuntimeError when smoke=False (zero silent toy fallbacks)
+    with pytest.raises(RuntimeError, match="Missing real dataset for suite 'multiturn'"):
+        load_suite_tasks("multiturn", tmp_path, smoke=False)
+    with pytest.raises(RuntimeError, match="Missing real dataset for suite 'lcb_self_repair'"):
+        load_suite_tasks("lcb_self_repair", tmp_path, smoke=False)
+
+    # Smoke mode still permits synthetic fallback for unit tests / offline dry-runs
+    smoke_mt = load_suite_tasks("multiturn", tmp_path, smoke=True)
+    assert len(smoke_mt) == 5
+
+    # Deterministic cap on lcb_code_gen via max_tasks_per_suite (0 = uncapped)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lcb_file = data_dir / "lcb_code_gen.jsonl"
+    with lcb_file.open("w", encoding="utf-8") as f:
+        for i in range(250):
+            f.write(json.dumps({"task_id": f"lcb_{i}", "prompt": f"Solve problem {i}"}) + "\n")
+    assert len(load_suite_tasks("lcb_code_gen", tmp_path, smoke=False, max_tasks_per_suite=200)) == 200
+    assert len(load_suite_tasks("lcb_code_gen", tmp_path, smoke=False, max_tasks_per_suite=0)) == 250
+
+
+def test_smoke_run_does_not_overwrite_canonical_multiturn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import json
+    import sys
+    import types
+    import src.benchmark_vllm as bv
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    raw_mt = data_dir / "heldout_multiturn_200.jsonl"
+    raw_mt.write_text(
+        json.dumps({"id": "mt_0", "messages": [{"role": "user", "content": "Build a stack."}]}) + "\n",
+        encoding="utf-8",
+    )
+    canon_mt = data_dir / "heldout_multiturn_200_canonical.jsonl"
+    assert not canon_mt.exists()
+
+    class _FakeResp:
+        def __init__(self, payload: object) -> None:
+            self._payload = payload
+
+        async def __aenter__(self) -> "_FakeResp":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def json(self) -> object:
+            return self._payload
+
+        async def text(self) -> str:
+            return str(self._payload)
+
+    class _FakeSession:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeSession":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str) -> _FakeResp:
+            if url.endswith("/v1/models"):
+                return _FakeResp({"data": [{"id": "thinkingmachines/Inkling-2-Mini"}]})
+            return _FakeResp("vllm:num_requests_running 0.0\n")
+
+    fake_aiohttp = types.ModuleType("aiohttp")
+    fake_aiohttp.ClientTimeout = lambda **kwargs: kwargs  # type: ignore[attr-defined]
+    fake_aiohttp.ClientSession = _FakeSession  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
+
+    async def _fake_stream(*args: object, **kwargs: object) -> dict[str, object]:
+        return {
+            "prompt_tokens": 10,
+            "output_tokens": 12,
+            "reasoning_tokens": 4,
+            "content_tokens": 8,
+            "finish_reason": "stop",
+            "has_content_after_reasoning": True,
+            "max_token_id": 100,
+            "output_sha256": "abc",
+            "ttft_ms": 10.0,
+            "decode_time_s": 0.1,
+            "e2e_time_s": 0.11,
+            "decode_tps": 110.0,
+            "e2e_tps": 109.0,
+            "tpot_ms": 9.0,
+            "reasoning_text": "think",
+            "content_text": "class Stack: pass",
+        }
+
+    monkeypatch.setattr(bv, "stream_chat_completion", _fake_stream)
+
+    args = bv.parse_args(
+        [
+            "--drive-root",
+            str(tmp_path),
+            "--arm",
+            "run_a_ar",
+            "--suites",
+            "multiturn",
+            "--regime",
+            "greedy",
+            "--warmup-prompts",
+            "0",
+            "--smoke",
+        ]
+    )
+    rc = asyncio.run(bv.run_benchmark_async(args))
+    assert rc == 0
+    # Smoke run must NEVER create or overwrite heldout_multiturn_200_canonical.jsonl
+    assert not canon_mt.exists()
+
+    # Verify canonical metadata fields are recorded in run_metadata.json & summary.json
+    meta = json.loads((tmp_path / "benchmarks" / "run_a_ar" / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["max_model_len"] == 16384
+    assert meta["max_num_batched_tokens"] == 2048
+    assert meta["gpu_memory_utilization"] == pytest.approx(0.90)
+    assert meta["max_tokens"] == 12288
+    assert meta["draft_sample_method"] is None
+
+
 def test_paired_bootstrap_ci_deterministic_and_clustered() -> None:
     vals_a = [10.0, 12.0, 11.0, 13.0, 10.5, 11.5]
     vals_b = [15.0, 18.0, 16.5, 19.5, 15.75, 17.25]  # exact 1.5x ratio

@@ -27,6 +27,11 @@ fi
 export LILICORR_EXP_ROOT="${EXP_ROOT}"
 export LILICORR_LOCAL_WORK="${LILICORR_LOCAL_WORK:-/tmp/lilicorr_work}"
 export LILICORR_LOCAL_LOGS="${LILICORR_LOCAL_LOGS:-/tmp/lilicorr_logs}"
+export LILICORR_CACHE_ROOT="${LILICORR_CACHE_ROOT:-${HOME}/.cache/lilicorr_sm_120}"
+export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${LILICORR_CACHE_ROOT}/vllm}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${LILICORR_CACHE_ROOT}/inductor}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${LILICORR_CACHE_ROOT}/triton}"
+export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-${LILICORR_CACHE_ROOT}/flashinfer}"
 export HF_HOME="${EXP_ROOT}/hf_cache"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export TQDM_DISABLE=1
@@ -50,7 +55,11 @@ if [[ "${cmd}" != "help" && "${cmd}" != "-h" && "${cmd}" != "--help" ]]; then
   mkdir -p \
     "${EXP_ROOT}"/{hf_cache,data,traces,checkpoints,benchmarks,patches,audits,logs} \
     "${LILICORR_LOCAL_WORK}" \
-    "${LILICORR_LOCAL_LOGS}"
+    "${LILICORR_LOCAL_LOGS}" \
+    "${VLLM_CACHE_ROOT}" \
+    "${TORCHINDUCTOR_CACHE_DIR}" \
+    "${TRITON_CACHE_DIR}" \
+    "${FLASHINFER_WORKSPACE_BASE}"
 fi
 
 if [[ -z "${HF_TOKEN:-}" && -f "${EXP_ROOT}/.hf_token" ]]; then
@@ -95,7 +104,7 @@ case "${cmd}" in
     echo "=== Installing transformers>=5.24.0 + experiment dependencies ==="
     uv pip install --python "${VENV_DIR}/bin/python" \
       "transformers>=5.24.0" \
-      pyarrow datasets safetensors pyyaml huggingface_hub datasketch pytest accelerate sentencepiece protobuf tiktoken einops
+      evalplus pyarrow datasets safetensors pyyaml huggingface_hub datasketch pytest accelerate sentencepiece protobuf tiktoken einops
 
     if [[ -d "${EXP_ROOT}/Model-Optimizer" ]]; then
       echo "=== Copying Model-Optimizer to fast local SSD ${LOCAL_MODELOPT_DIR} ==="
@@ -527,12 +536,30 @@ PY
     ;;
 
   stage2-baselines)
-    echo "=== Stage 2: Locked Baselines (Run A AR + Run B Bundled DSpark, ${CUDAGRAPH_MODE}) ==="
-    python3 src/benchmark_vllm.py \
-      --drive-root "${EXP_ROOT}" \
-      --arm "${ARM:-run_a_ar}" \
-      --cudagraph-mode "${CUDAGRAPH_MODE}" \
-      "$@"
+    if [[ -n "${ARM:-}" ]]; then
+      ARMS=("${ARM}")
+    else
+      ARMS=(run_a_ar run_b_dspark)
+    fi
+    echo "=== Stage 2: Locked Baselines (${ARMS[*]}, ${CUDAGRAPH_MODE}) ==="
+    for idx in "${!ARMS[@]}"; do
+      arm="${ARMS[${idx}]}"
+      echo "--- Stage 2 arm $((idx + 1))/${#ARMS[@]}: ${arm} ---"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm "${arm}" \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --manage-server \
+        "$@"
+      if (( idx + 1 < ${#ARMS[@]} )) && command -v nvidia-smi >/dev/null 2>&1; then
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${arm} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${arm} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    done
     ;;
 
   pilot)
@@ -798,7 +825,15 @@ PY
     echo "=== Gate 2 Pre-flight 2-Min Training Speed A/B PASSED ==="
     ;;
 
+  reset-train-state)
+    echo "=== Clearing local SSD training checkpoints at ${LILICORR_LOCAL_WORK}/checkpoints for fresh step-0 start ==="
+    rm -rf "${LILICORR_LOCAL_WORK}/checkpoints"
+    ;;
+
   train-25k)
+    # Note: keeps --resume intact (never deletes local ckpts automatically).
+    # For a fresh step-0 start (e.g. Gate 2a after Gate 1), run:
+    #   ./scripts/nebius_run.sh reset-train-state
     echo "=== Gate 2: 25K x 4 ep LiLiCorr training on RTX PRO 6000 (teacher=${TEACHER_MODE}, max_seq_len=8192, anchors=512, cb=512, dynamo=64, GBS=64) ==="
     python3 src/train_lilicorr.py \
       --drive-root "${EXP_ROOT}" \
@@ -828,14 +863,47 @@ PY
     ;;
 
   stage5-runc)
-    echo "=== Stage 5: Run C Custom Coding LiLiCorr vLLM Benchmark (${CUDAGRAPH_MODE}) ==="
+    K_VALUES="${K_VALUES:-7}"
+    read -r -a K_LIST <<< "${K_VALUES}"
+    echo "=== Stage 5: Run C Custom Coding LiLiCorr vLLM Benchmark (K_VALUES=${K_VALUES}, ${CUDAGRAPH_MODE}) ==="
     python3 patches/apply_vllm_lilicorr_patch.py --apply
-    python3 src/benchmark_vllm.py \
-      --drive-root "${EXP_ROOT}" \
-      --arm run_c_lilicorr \
-      --draft-model "${EXP_ROOT}/checkpoints/final_lilicorr_export" \
-      --cudagraph-mode "${CUDAGRAPH_MODE}" \
-      "$@"
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+    has_output_dir=0
+    for arg in "$@"; do
+      if [[ "${arg}" == "--output-dir" || "${arg}" == --output-dir=* ]]; then
+        has_output_dir=1
+        break
+      fi
+    done
+    for idx in "${!K_LIST[@]}"; do
+      k="${K_LIST[${idx}]}"
+      OUT_ARGS=()
+      if (( ! has_output_dir )); then
+        if [[ "${k}" == "7" ]]; then
+          OUT_ARGS=(--output-dir "${EXP_ROOT}/benchmarks/run_c_lilicorr")
+        else
+          OUT_ARGS=(--output-dir "${EXP_ROOT}/benchmarks/run_c_lilicorr_k${k}")
+        fi
+      fi
+      echo "--- Stage 5 Run C (k=${k}) ---"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${EXP_ROOT}/checkpoints/final_lilicorr_export" \
+        --k "${k}" \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --manage-server \
+        "${OUT_ARGS[@]}" \
+        "$@"
+      if (( idx + 1 < ${#K_LIST[@]} )) && command -v nvidia-smi >/dev/null 2>&1; then
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-Run-C(k=${k}) GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after Run C k=${k} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    done
     ;;
 
   compare)
@@ -863,14 +931,16 @@ Commands (all write RC=<exit_code> to DONE_FLAG on EXIT):
   extract-25k       Extract Option C NVFP4 hidden-state chunks for 25K traces
   gate2-train-ab    Run ~2-min pre-train-25k speed A/B (cb=64/dynamo=8 vs cb=512/dynamo=64, 80 micro-batches/arm)
   train-25k         Train 25K x 4 ep LiLiCorr drafter on RTX PRO 6000 (Gate 2: max_seq_len=8192, anchors=512, cb=512, dynamo=64, GBS=64)
+  reset-train-state Clear local SSD /tmp/lilicorr_work/checkpoints before a fresh step-0 training run
   traces-71k        Generate full ~78.9K (90/10) traces (Gate 3)
   offline-verify    Run 30-prompt offline verification harness (Gate G5.1; alias: verify)
-  stage5-runc       Apply vLLM LiLiCorr patch & run Stage 5 Run C benchmark
+  stage5-runc       Apply vLLM LiLiCorr patch & run Stage 5 Run C benchmark (set K_VALUES="3 5 7" for k-sweep)
   compare           Compare Run A vs Run B vs Run C benchmark metrics
 
 Environment overrides:
   EXP_ROOT=/mnt/exp  PROMPTS_PATH=<auto 90/10 or 100k>  TEACHER_MODE=vllm_inline
-  CUDAGRAPH_MODE=FULL_AND_PIECEWISE  REASONING_EFFORT=high  DONE_FLAG=/mnt/exp/logs/<cmd>.done
+  CUDAGRAPH_MODE=FULL_AND_PIECEWISE  REASONING_EFFORT=high  K_VALUES=7  ARM=<run_a_ar|run_b_dspark>
+  LILICORR_CACHE_ROOT=~/.cache/lilicorr_sm_120  DONE_FLAG=/mnt/exp/logs/<cmd>.done
 EOF
     ;;
 

@@ -27,6 +27,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.colab_ops import DRIVE_ROOT, LOCAL_LOGS, get_gpu_memory_used_mib, write_heartbeat
+from src.colab_ops import (
+    DRIVE_ROOT,
+    LOCAL_LOGS,
+    get_gpu_memory_used_mib,
+    start_vllm_server,
+    stop_vllm_server,
+    write_heartbeat,
+)
 
 try:
     from src.numerics import UNPADDED_VOCAB_SIZE
@@ -43,18 +51,26 @@ except ImportError:  # Allow lightweight benchmark/test environments without tor
 
 LOGGER = logging.getLogger("benchmark_vllm")
 
+DEFAULT_MODEL_ID = "thinkingmachines/Inkling-2-Mini"
 DEFAULT_CUDAGRAPH_MODE = "FULL_AND_PIECEWISE"
+DEFAULT_MAX_MODEL_LEN = 16384
+DEFAULT_MAX_NUM_BATCHED_TOKENS = 2048
+DEFAULT_GPU_MEMORY_UTILIZATION = 0.90
+DEFAULT_MAX_TOKENS = 12288
+DEFAULT_DRAFT_SAMPLE_METHOD = "probabilistic"
+DEFAULT_MAX_TASKS_PER_SUITE = 200
 VALID_LILICORR_K_VALUES = (3, 5, 7)
 
 
 def build_vllm_serve_command(
     *,
     arm: str,
-    model_id: str = "thinkingmachines/Inkling-2-Mini",
+    model_id: str = DEFAULT_MODEL_ID,
     host: str = "127.0.0.1",
     port: int = 8000,
-    max_model_len: int = 8192,
-    gpu_memory_utilization: float = 0.85,
+    max_model_len: int = DEFAULT_MAX_MODEL_LEN,
+    max_num_batched_tokens: int = DEFAULT_MAX_NUM_BATCHED_TOKENS,
+    gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION,
     seed: int = 42,
     cudagraph_mode: str = DEFAULT_CUDAGRAPH_MODE,
     num_speculative_tokens: int = 7,
@@ -62,8 +78,10 @@ def build_vllm_serve_command(
 ) -> list[str]:
     """Build the canonical Gate G0.2-locked ``vllm serve`` command for Run A/B/C.
 
-    All three arms default to ``FULL_AND_PIECEWISE`` CUDA graph mode for apples-to-apples
-    throughput comparison on RTX PRO 6000 Blackwell.
+    All three arms default to ``FULL_AND_PIECEWISE`` CUDA graph mode,
+    ``max_model_len=16384``, ``max_num_batched_tokens=2048``, and
+    ``gpu_memory_utilization=0.90`` for apples-to-apples throughput comparison
+    on RTX PRO 6000 Blackwell.
     """
     cmd = [
         "vllm",
@@ -79,6 +97,8 @@ def build_vllm_serve_command(
         "inkling",
         "--max-model-len",
         str(max_model_len),
+        "--max-num-batched-tokens",
+        str(max_num_batched_tokens),
         "--gpu-memory-utilization",
         str(gpu_memory_utilization),
         "--enable-prefix-caching",
@@ -97,7 +117,7 @@ def build_vllm_serve_command(
         spec_cfg = {
             "method": "dspark",
             "num_speculative_tokens": int(num_speculative_tokens),
-            "draft_sample_method": "probabilistic",
+            "draft_sample_method": DEFAULT_DRAFT_SAMPLE_METHOD,
             "enable_adaptive_verification": False,
         }
         cmd.extend(["--speculative-config", json.dumps(spec_cfg)])
@@ -114,6 +134,7 @@ def build_vllm_serve_command(
             "method": "lilicorr",
             "model": str(draft_model),
             "num_speculative_tokens": k,
+            "draft_sample_method": DEFAULT_DRAFT_SAMPLE_METHOD,
         }
         cmd.extend(["--speculative-config", json.dumps(spec_cfg)])
         return cmd
@@ -364,12 +385,28 @@ def collect_hardware_and_git_metadata() -> dict[str, Any]:
     }
 
 
-def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[dict[str, Any]]:
-    """Load benchmark tasks for the requested suite."""
-    limit = 5 if smoke else None
+def load_suite_tasks(
+    suite: str,
+    drive_root: Path,
+    smoke: bool = False,
+    max_tasks_per_suite: int = DEFAULT_MAX_TASKS_PER_SUITE,
+) -> list[dict[str, Any]]:
+    """Load benchmark tasks for the requested suite.
+
+    When ``smoke=False`` (all real benchmark runs), raises ``RuntimeError`` if a
+    requested suite's real dataset cannot be loaded (zero silent toy fallbacks).
+    """
+    if smoke:
+        limit: int | None = 5
+    elif suite == "lcb_code_gen" and max_tasks_per_suite and max_tasks_per_suite > 0:
+        limit = int(max_tasks_per_suite)
+    else:
+        limit = None
     tasks: list[dict[str, Any]] = []
 
     if suite == "humaneval_plus":
+        evalplus_err: Exception | None = None
+        hf_err: Exception | None = None
         try:
             from evalplus.data import get_human_eval_plus
 
@@ -384,7 +421,33 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                     }
                 )
         except Exception as exc:
-            LOGGER.warning("EvalPlus HumanEval+ unavailable (%s); using fallback coding tasks.", exc)
+            evalplus_err = exc
+            LOGGER.warning("EvalPlus HumanEval+ unavailable (%s); trying HF datasets evalplus/humanevalplus.", exc)
+            try:
+                from datasets import load_dataset
+
+                ds = load_dataset("evalplus/humanevalplus", split="test")
+                for idx, row in enumerate(ds):
+                    tid = str(row.get("task_id") or f"HumanEval/{idx}")
+                    tasks.append(
+                        {
+                            "suite": suite,
+                            "task_id": tid,
+                            "conversation_id": tid,
+                            "messages": [{"role": "user", "content": str(row["prompt"])}],
+                        }
+                    )
+            except Exception as exc2:
+                hf_err = exc2
+
+        if not tasks:
+            if not smoke:
+                raise RuntimeError(
+                    "Failed to load real dataset for suite 'humaneval_plus' "
+                    f"(evalplus error: {evalplus_err}; HF datasets error: {hf_err}). "
+                    "Install evalplus or ensure HF datasets access to evalplus/humanevalplus."
+                )
+            LOGGER.warning("Smoke mode: using synthetic fallback tasks for humaneval_plus.")
             for i in range(5):
                 tasks.append(
                     {
@@ -395,6 +458,8 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                     }
                 )
     elif suite == "mbpp_plus":
+        evalplus_err = None
+        hf_err = None
         try:
             from evalplus.data import get_mbpp_plus
 
@@ -409,7 +474,33 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                     }
                 )
         except Exception as exc:
-            LOGGER.warning("EvalPlus MBPP+ unavailable (%s); using fallback tasks.", exc)
+            evalplus_err = exc
+            LOGGER.warning("EvalPlus MBPP+ unavailable (%s); trying HF datasets evalplus/mbppplus.", exc)
+            try:
+                from datasets import load_dataset
+
+                ds = load_dataset("evalplus/mbppplus", split="test")
+                for idx, row in enumerate(ds):
+                    tid = str(row.get("task_id") or f"Mbpp/{idx}")
+                    tasks.append(
+                        {
+                            "suite": suite,
+                            "task_id": tid,
+                            "conversation_id": tid,
+                            "messages": [{"role": "user", "content": str(row["prompt"])}],
+                        }
+                    )
+            except Exception as exc2:
+                hf_err = exc2
+
+        if not tasks:
+            if not smoke:
+                raise RuntimeError(
+                    "Failed to load real dataset for suite 'mbpp_plus' "
+                    f"(evalplus error: {evalplus_err}; HF datasets error: {hf_err}). "
+                    "Install evalplus or ensure HF datasets access to evalplus/mbppplus."
+                )
+            LOGGER.warning("Smoke mode: using synthetic fallback tasks for mbpp_plus.")
             for i in range(5):
                 tasks.append(
                     {
@@ -440,6 +531,11 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                         }
                     )
         else:
+            if not smoke:
+                raise RuntimeError(
+                    f"Missing real dataset for suite 'multiturn': neither {canon} nor {raw} exists."
+                )
+            LOGGER.warning("Smoke mode: using synthetic fallback tasks for multiturn.")
             for i in range(5):
                 tasks.append(
                     {
@@ -511,7 +607,12 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                                 }
                             )
             except Exception as exc:
-                LOGGER.warning("LiveCodeBench hf_hub_download unavailable (%s); using fallback tasks.", exc)
+                if not smoke:
+                    raise RuntimeError(
+                        f"Failed to load real dataset for suite 'lcb_code_gen' via hf_hub_download ({exc}). "
+                        f"Provide {custom_file} or ensure HF Hub access to livecodebench/code_generation_lite."
+                    ) from exc
+                LOGGER.warning("Smoke mode: LiveCodeBench unavailable (%s); using synthetic fallback tasks.", exc)
                 for i in range(5):
                     tasks.append(
                         {
@@ -526,7 +627,48 @@ def load_suite_tasks(suite: str, drive_root: Path, smoke: bool = False) -> list[
                             ],
                         }
                     )
+        elif suite == "ood_control":
+            try:
+                from datasets import load_dataset
+
+                ds = load_dataset("openai/gsm8k", "main", split="test[:100]")
+                for idx, row in enumerate(ds):
+                    tid = f"gsm8k_{idx}"
+                    tasks.append(
+                        {
+                            "suite": suite,
+                            "task_id": tid,
+                            "conversation_id": tid,
+                            "messages": [{"role": "user", "content": str(row["question"])}],
+                        }
+                    )
+            except Exception as exc:
+                if not smoke:
+                    raise RuntimeError(
+                        f"Failed to load real dataset for suite 'ood_control' ({custom_file} missing and "
+                        f"HF datasets openai/gsm8k failed: {exc})."
+                    ) from exc
+                LOGGER.warning("Smoke mode: openai/gsm8k unavailable (%s); using synthetic fallback tasks.", exc)
+                for i in range(5):
+                    tasks.append(
+                        {
+                            "suite": suite,
+                            "task_id": f"{suite}_{i}",
+                            "conversation_id": f"{suite}_{i}",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": f"[{suite}] Solve math reasoning problem #{i}: compute 17 * ({i + 3}) + 42.",
+                                }
+                            ],
+                        }
+                    )
         else:
+            if not smoke:
+                raise RuntimeError(
+                    f"Missing real dataset for suite '{suite}': {custom_file} does not exist."
+                )
+            LOGGER.warning("Smoke mode: using synthetic fallback tasks for %s.", suite)
             for i in range(5):
                 tasks.append(
                     {
@@ -721,12 +863,20 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
         model_id = models_info["data"][0]["id"]
         hw_meta = collect_hardware_and_git_metadata()
         cudagraph_mode = getattr(args, "cudagraph_mode", DEFAULT_CUDAGRAPH_MODE)
+        max_model_len = int(getattr(args, "max_model_len", DEFAULT_MAX_MODEL_LEN))
+        max_num_batched_tokens = int(getattr(args, "max_num_batched_tokens", DEFAULT_MAX_NUM_BATCHED_TOKENS))
+        gpu_memory_utilization = float(getattr(args, "gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION))
+        max_tasks_per_suite = int(getattr(args, "max_tasks_per_suite", DEFAULT_MAX_TASKS_PER_SUITE))
         draft_model = getattr(args, "draft_model", None)
+        draft_sample_method = DEFAULT_DRAFT_SAMPLE_METHOD if args.arm in ("run_b_dspark", "run_c_lilicorr") else None
         expected_serve_cmd: list[str] | None = None
         if args.arm != "run_c_lilicorr" or draft_model is not None:
             expected_serve_cmd = build_vllm_serve_command(
                 arm=args.arm,
                 model_id=model_id,
+                max_model_len=max_model_len,
+                max_num_batched_tokens=max_num_batched_tokens,
+                gpu_memory_utilization=gpu_memory_utilization,
                 cudagraph_mode=cudagraph_mode,
                 num_speculative_tokens=args.k,
                 draft_model=draft_model,
@@ -737,6 +887,10 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
             "model_id": model_id,
             "base_url": args.base_url,
             "cudagraph_mode": cudagraph_mode,
+            "max_model_len": max_model_len,
+            "max_num_batched_tokens": max_num_batched_tokens,
+            "gpu_memory_utilization": gpu_memory_utilization,
+            "draft_sample_method": draft_sample_method,
             "draft_model": str(draft_model) if draft_model else None,
             "lilicorr_patch_active": bool(patch_status["active"]) if patch_status else None,
             "expected_serve_cmd": expected_serve_cmd,
@@ -744,6 +898,7 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
             "concurrency": args.concurrency,
             "reasoning_effort": args.reasoning_effort,
             "max_tokens": args.max_tokens,
+            "max_tasks_per_suite": max_tasks_per_suite,
             "seed": args.seed,
             "smoke": args.smoke,
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -767,11 +922,12 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
             )
         await wait_for_quiescence(session, args.base_url)
 
-        suites = (
-            ["humaneval_plus", "mbpp_plus", "lcb_code_gen", "lcb_self_repair", "multiturn", "ood_control"]
-            if args.suites == "all"
-            else [s.strip() for s in args.suites.split(",") if s.strip()]
-        )
+        if args.suites == "all":
+            suites = ["humaneval_plus", "mbpp_plus", "lcb_code_gen", "multiturn", "ood_control"]
+            if (args.drive_root / "data" / "lcb_self_repair.jsonl").exists():
+                suites.insert(3, "lcb_self_repair")
+        else:
+            suites = [s.strip() for s in args.suites.split(",") if s.strip()]
         regimes = ["greedy", "stochastic"] if args.regime == "both" else [args.regime]
         suite_summaries: dict[str, Any] = {}
         canonical_mt_rows: list[dict[str, Any]] = []
@@ -781,7 +937,12 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
             for suite in suites:
                 if regime == "stochastic" and suite in ("lcb_self_repair", "ood_control"):
                     continue
-                tasks = load_suite_tasks(suite, args.drive_root, smoke=args.smoke)
+                tasks = load_suite_tasks(
+                    suite,
+                    args.drive_root,
+                    smoke=args.smoke,
+                    max_tasks_per_suite=max_tasks_per_suite,
+                )
                 reps = 1
                 if regime == "stochastic" and not args.smoke:
                     if suite == "humaneval_plus":
@@ -907,7 +1068,7 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
                     },
                 )
 
-        if canonical_mt_rows:
+        if canonical_mt_rows and not args.smoke:
             canon_path = args.drive_root / "data" / "heldout_multiturn_200_canonical.jsonl"
             canon_path.parent.mkdir(parents=True, exist_ok=True)
             with open(canon_path, "w", encoding="utf-8") as cf:
@@ -929,6 +1090,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stage 2/5: Async vLLM Dual-Regime Benchmark Runner")
     parser.add_argument("--drive-root", type=Path, default=DRIVE_ROOT)
     parser.add_argument("--arm", choices=["run_a_ar", "run_b_dspark", "run_c_lilicorr"], required=True)
+    parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--base-url", type=str, default="http://127.0.0.1:8000")
     parser.add_argument("--suites", type=str, default="all")
     parser.add_argument("--regime", choices=["greedy", "stochastic", "both"], default="both")
@@ -939,6 +1101,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_CUDAGRAPH_MODE,
         choices=["FULL_AND_PIECEWISE", "PIECEWISE", "FULL", "NONE"],
         help="vLLM CUDA graph mode (default: FULL_AND_PIECEWISE per Gate G0.2)",
+    )
+    parser.add_argument("--max-model-len", type=int, default=DEFAULT_MAX_MODEL_LEN)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=DEFAULT_MAX_NUM_BATCHED_TOKENS)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
+    parser.add_argument(
+        "--max-tasks-per-suite",
+        type=int,
+        default=DEFAULT_MAX_TASKS_PER_SUITE,
+        help="Deterministic cap for large suites like lcb_code_gen (default: 200; 0 = uncapped)",
+    )
+    parser.add_argument(
+        "--manage-server",
+        action="store_true",
+        help="Start and stop the local vLLM server automatically around the benchmark run",
+    )
+    parser.add_argument(
+        "--server-timeout",
+        type=int,
+        default=int(os.environ.get("VLLM_STARTUP_TIMEOUT", "600")),
+        help="Health-check startup timeout in seconds when --manage-server is set",
     )
     parser.add_argument(
         "--draft-model",
@@ -959,7 +1141,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--reasoning-effort", type=str, default="high")
-    parser.add_argument("--max-tokens", type=int, default=6144)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--warmup-prompts", type=int, default=8)
     parser.add_argument("--smoke", action="store_true")
@@ -970,7 +1152,45 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     args = parse_args(argv)
-    return asyncio.run(run_benchmark_async(args))
+    if not args.manage_server:
+        return asyncio.run(run_benchmark_async(args))
+
+    if args.arm == "run_c_lilicorr" and not args.skip_patch_check:
+        verify_lilicorr_patch_active(args.vllm_root)
+
+    parsed_url = urllib.parse.urlparse(args.base_url)
+    host = parsed_url.hostname or "127.0.0.1"
+    port = parsed_url.port or 8000
+    serve_cmd = build_vllm_serve_command(
+        arm=args.arm,
+        model_id=args.model_id,
+        host=host,
+        port=port,
+        max_model_len=args.max_model_len,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        seed=args.seed,
+        cudagraph_mode=args.cudagraph_mode,
+        num_speculative_tokens=args.k,
+        draft_model=args.draft_model,
+    )
+    log_path = args.drive_root / "logs" / f"vllm_{args.arm}_k{args.k}.log"
+    pid_path = LOCAL_LOGS / f"vllm_{args.arm}_k{args.k}.pid"
+    health_url = f"{args.base_url.rstrip('/')}/health"
+
+    LOGGER.info("Starting managed vLLM server for %s (k=%d): %s", args.arm, args.k, " ".join(serve_cmd))
+    try:
+        start_vllm_server(
+            cmd=serve_cmd,
+            log_path=log_path,
+            pid_path=pid_path,
+            health_url=health_url,
+            timeout_s=args.server_timeout,
+        )
+        return asyncio.run(run_benchmark_async(args))
+    finally:
+        LOGGER.info("Stopping managed vLLM server for %s (k=%d)...", args.arm, args.k)
+        stop_vllm_server(pid_path, max_vram_mib=500)
 
 
 if __name__ == "__main__":
