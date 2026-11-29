@@ -1275,12 +1275,28 @@ if _VLLM_AVAILABLE:
                     base=spec.rope_theta,
                     is_neox_style=True,
                 )
+            attn_kwargs: dict[str, Any] = {
+                "num_kv_heads": self.num_kv_heads,
+                "prefix": f"{prefix}.attn",
+            }
+            try:
+                from vllm.v1.attention.backends.triton_attn import (
+                    TritonAttentionBackend,
+                )
+
+                # On SM120 (Blackwell RTX PRO 6000) + CUDA 13.0 driver 580,
+                # vLLM's FA2 non-causal varlen_fwd kernel hits PTX version
+                # mismatch; TritonAttentionBackend compiles natively for SM120,
+                # supports non-causal DFlash attention, and has ALWAYS CUDA
+                # graph support (FULL_AND_PIECEWISE).
+                attn_kwargs["attn_backend"] = TritonAttentionBackend
+            except Exception:
+                pass
             self.attn = Attention(
                 self.num_heads,
                 self.head_dim,
                 self.head_dim**-0.5,
-                num_kv_heads=self.num_kv_heads,
-                prefix=f"{prefix}.attn",
+                **attn_kwargs,
             )
 
         def store_context_kv(
