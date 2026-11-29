@@ -444,7 +444,7 @@ def build_export_config(cfg: dict[str, Any]) -> dict[str, Any]:
     }
     return {
         "architectures": ["Inkling2LiLiCorrModel"],
-        "model_type": "dflash",
+        "model_type": "qwen3",
         "projector_type": s["projector_type"],
         "hidden_size": s["hidden_size"],
         "num_hidden_layers": s["num_hidden_layers"],

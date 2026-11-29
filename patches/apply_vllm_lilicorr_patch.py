@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-PATCH_MARKER = "# [INKLING2_LILICORR_PATCH_V3]"
+PATCH_MARKER = "# [INKLING2_LILICORR_PATCH_V4]"
 LILICORR_CONFIG_QUALNAME = (
     "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config."
     "Inkling2LiLiCorrSpeculatorConfig"
@@ -200,6 +200,10 @@ def _register_inkling2_lilicorr_models() -> None:
     try:
         ModelRegistry.register_model(
             "Inkling2LiLiCorrModel",
+            "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2:Inkling2LiLiCorrModel",
+        )
+        ModelRegistry.register_model(
+            "DFlashInkling2LiLiCorrModel",
             "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2:Inkling2LiLiCorrModel",
         )
         ModelRegistry.register_model(
