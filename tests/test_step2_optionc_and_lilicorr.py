@@ -275,7 +275,12 @@ def test_vllm_lilicorr_patch_circular_import_and_registry_runtime(tmp_path: Path
         "def registered_speculative_methods():\n"
         "    return sorted(_CUSTOM_METHODS)\n"
         "def get_custom_speculator_config_class(method):\n"
-        "    return _CUSTOM_METHODS.get(method)\n"
+        "    obj = _CUSTOM_METHODS.get(method)\n"
+        "    if isinstance(obj, str):\n"
+        "        import importlib\n"
+        "        mod_name, attr = obj.rsplit('.', 1)\n"
+        "        obj = getattr(importlib.import_module(mod_name), attr)\n"
+        "    return obj\n"
         "def get_method_config_class(spec):\n"
         "    if spec.method in _BUILTIN_METHODS:\n"
         "        return _BUILTIN_METHODS[spec.method]\n"
@@ -283,6 +288,7 @@ def test_vllm_lilicorr_patch_circular_import_and_registry_runtime(tmp_path: Path
         encoding="utf-8",
     )
     (vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "eagle" / "config.py").write_text(
+        "from vllm.config import SpeculativeConfig\n"
         "def wrap_eagle_hf_config(spec, base_method):\n"
         "    spec._wrapped_base_method = base_method\n",
         encoding="utf-8",
@@ -353,6 +359,8 @@ def test_vllm_lilicorr_patch_circular_import_and_registry_runtime(tmp_path: Path
 
         spec_mod = importlib.import_module("vllm.v1.worker.gpu.spec_decode.speculator_config")
         assert "lilicorr" in spec_mod.registered_speculative_methods()
+        # Finish vllm.config initialization before lazy resolution of the speculator config.
+        sys.modules["vllm.config"].SpeculativeConfig = object  # type: ignore[attr-defined]
         custom_cls = spec_mod.get_custom_speculator_config_class("lilicorr")
         assert custom_cls is not None
         assert custom_cls.base_method == "dflash"

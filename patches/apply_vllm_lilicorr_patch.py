@@ -24,7 +24,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-PATCH_MARKER = "# [INKLING2_LILICORR_PATCH_V2]"
+PATCH_MARKER = "# [INKLING2_LILICORR_PATCH_V3]"
+LILICORR_CONFIG_QUALNAME = (
+    "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config."
+    "Inkling2LiLiCorrSpeculatorConfig"
+)
 MANIFEST_NAME = ".inkling2_lilicorr_patch_manifest.json"
 SOURCE_MODULE = Path(__file__).resolve().parent / "vllm_inkling2_lilicorr.py"
 SOURCE_CONFIG_MODULE = (
@@ -101,14 +105,11 @@ def _patch_speculative_config(path: Path) -> bool:
 def _ensure_inkling2_lilicorr_registered() -> None:
     if "lilicorr" in registered_speculative_methods():
         return
-    from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config import (
-        Inkling2LiLiCorrSpeculatorConfig,
-    )
     from vllm.v1.worker.gpu.spec_decode.speculator_config import (
         register_speculative_method,
     )
 
-    register_speculative_method("lilicorr", Inkling2LiLiCorrSpeculatorConfig)
+    register_speculative_method("lilicorr", {LILICORR_CONFIG_QUALNAME!r})
 
 
 _ensure_inkling2_lilicorr_registered()
@@ -160,11 +161,10 @@ def _register_inkling2_lilicorr_method() -> None:
     try:
         if "lilicorr" in registered_speculative_methods():
             return
-        from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config import (
-            Inkling2LiLiCorrSpeculatorConfig,
-        )
-
-        register_speculative_method("lilicorr", Inkling2LiLiCorrSpeculatorConfig)
+        if "_CUSTOM_CONFIGS" in globals():
+            _CUSTOM_CONFIGS["lilicorr"] = {LILICORR_CONFIG_QUALNAME!r}
+        else:
+            register_speculative_method("lilicorr", {LILICORR_CONFIG_QUALNAME!r})
     except Exception:
         logging.getLogger(__name__).exception(
             "Failed to register Inkling2 LiLiCorr speculative method."
