@@ -398,6 +398,134 @@ PY
     echo "=== Gate 0.5 Pre-flight PASSED ==="
     ;;
 
+  gate05-train)
+    echo "=== Gate 0.5 Step 4/4: 10-step train_lilicorr.py dry-run + mid-epoch --resume check ==="
+    DRYRUN_ROOT="${LILICORR_LOCAL_WORK}/gate05_train_dryrun"
+    rm -rf "${DRYRUN_ROOT}"
+    mkdir -p "${DRYRUN_ROOT}/checkpoints" "${DRYRUN_ROOT}/audits" "${DRYRUN_ROOT}/work"
+
+    PHASE1_LOG="${DRYRUN_ROOT}/phase1_step5.log"
+    PHASE2_LOG="${DRYRUN_ROOT}/phase2_step10.log"
+
+    LILICORR_LOCAL_WORK="${DRYRUN_ROOT}/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRYRUN_ROOT}" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${EXP_ROOT}/traces_pilot" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --max-prompts 500 \
+      --epochs 3 \
+      --max-seq-len 8192 \
+      --num-anchors 512 \
+      --micro-batch-size 1 \
+      --grad-accum 64 \
+      --ckpt-every 5 \
+      --dry-run-steps 5 \
+      2>&1 | tee "${PHASE1_LOG}"
+
+    LILICORR_LOCAL_WORK="${DRYRUN_ROOT}/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRYRUN_ROOT}" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${EXP_ROOT}/traces_pilot" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --max-prompts 500 \
+      --epochs 3 \
+      --max-seq-len 8192 \
+      --num-anchors 512 \
+      --micro-batch-size 1 \
+      --grad-accum 64 \
+      --ckpt-every 5 \
+      --dry-run-steps 10 \
+      --resume \
+      2>&1 | tee "${PHASE2_LOG}"
+
+    python3 - "${DRYRUN_ROOT}" "${PHASE1_LOG}" "${PHASE2_LOG}" "${EXP_ROOT}/audits/gate05_train_dryrun.json" <<'PY'
+import json, math, sys
+from pathlib import Path
+import torch
+
+dryrun_root = Path(sys.argv[1])
+p1_log = Path(sys.argv[2]).read_text(encoding="utf-8", errors="ignore")
+p2_log = Path(sys.argv[3]).read_text(encoding="utf-8", errors="ignore")
+out_path = Path(sys.argv[4])
+
+def _extract_last_json(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    search_end = len(text)
+    while True:
+        idx = text.rfind('"gate"', 0, search_end)
+        if idx == -1:
+            raise RuntimeError("Could not locate Gate G4.2 JSON report in train_lilicorr.py output.")
+        start = text.rfind("{", 0, idx)
+        if start == -1:
+            raise RuntimeError("Malformed JSON around 'gate' in train_lilicorr.py output.")
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict) and obj.get("gate") == "G4.2":
+                return obj
+        except json.JSONDecodeError:
+            pass
+        search_end = idx
+
+r1 = _extract_last_json(p1_log)
+r2 = _extract_last_json(p2_log)
+
+vram1 = float(r1.get("peak_vram_gb", 0.0))
+vram2 = float(r2.get("peak_vram_gb", 0.0))
+max_vram = max(vram1, vram2)
+if max_vram >= 55.0:
+    raise RuntimeError(f"Gate 0.5 FAILED: peak VRAM {max_vram:.2f} GiB >= 55.0 GiB limit")
+
+for label, rep in (("phase1", r1), ("phase2", r2)):
+    for key in ("first_5_avg_loss", "last_5_avg_loss"):
+        val = float(rep.get(key, float("nan")))
+        if not math.isfinite(val):
+            raise RuntimeError(f"Gate 0.5 FAILED: non-finite {label}.{key}={val}")
+
+ckpt_dir = dryrun_root / "checkpoints"
+step_dirs = sorted(ckpt_dir.glob("step-*"))
+states = {}
+for sd in step_dirs:
+    json_path = sd / "trainer_state.json"
+    pt_path = sd / "trainer_state.pt"
+    if json_path.exists():
+        st = json.loads(json_path.read_text(encoding="utf-8"))
+    elif pt_path.exists():
+        st = torch.load(pt_path, map_location="cpu", weights_only=False)
+    else:
+        continue
+    states[sd.name] = {
+        "global_step": int(st.get("global_step", 0)),
+        "samples_seen": int(st.get("samples_seen", 0)),
+        "epoch": int(st.get("epoch", 0)),
+        "batch_idx_in_epoch": int(st.get("batch_idx_in_epoch", 0)),
+        "samples_seen_in_epoch": int(st.get("samples_seen_in_epoch", 0)),
+    }
+
+ordered = sorted(states.values(), key=lambda x: x["global_step"])
+if len(ordered) < 2:
+    raise RuntimeError(f"Gate 0.5 FAILED: expected >=2 checkpoints (step-00005 & step-00010), found {states}")
+
+s5, s10 = ordered[0], ordered[-1]
+if not (s10["global_step"] > s5["global_step"] and s10["samples_seen"] > s5["samples_seen"]):
+    raise RuntimeError(f"Gate 0.5 FAILED: mid-epoch resume did not advance cleanly: step5={s5}, step10={s10}")
+
+audit = {
+    "gate": "Gate0.5_Train_DryRun",
+    "phase1_report": r1,
+    "phase2_report": r2,
+    "checkpoint_states": states,
+    "max_peak_vram_gb": round(max_vram, 2),
+    "vram_under_55gb": max_vram < 55.0,
+    "resume_samples_advanced": s10["samples_seen"] > s5["samples_seen"],
+    "passed": True,
+}
+out_path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+print(json.dumps(audit, indent=2))
+PY
+    rm -rf "${DRYRUN_ROOT}"
+    echo "=== Gate 0.5 Step 4/4 Train Dry-Run PASSED ==="
+    ;;
+
   stage2-baselines)
     echo "=== Stage 2: Locked Baselines (Run A AR + Run B Bundled DSpark, ${CUDAGRAPH_MODE}) ==="
     python3 src/benchmark_vllm.py \
@@ -438,7 +566,12 @@ PY
       fi
     fi
     SHARD_SIZE="${SHARD_SIZE:-256}"
-    echo "=== Generating ${MAX_PROMPTS} traces from ${PROMPTS_PATH} (high@12288, max_num_seqs=128, max_num_batched_tokens=2048, shard=${SHARD_SIZE}, ${CUDAGRAPH_MODE}) ==="
+    USE_DSPARK="${USE_DSPARK:-1}"
+    DSPARK_ARGS=()
+    if [[ "${USE_DSPARK}" != "0" ]]; then
+      DSPARK_ARGS+=(--use-dspark)
+    fi
+    echo "=== Generating ${MAX_PROMPTS} traces from ${PROMPTS_PATH} (high@12288, use_dspark=${USE_DSPARK}, max_num_seqs=128, max_num_batched_tokens=2048, shard=${SHARD_SIZE}, ${CUDAGRAPH_MODE}) ==="
     python3 src/generate_traces.py \
       --drive-root "${EXP_ROOT}" \
       --prompts-path "${PROMPTS_PATH}" \
@@ -453,6 +586,7 @@ PY
       --kv-cache-dtype auto \
       --cudagraph-mode "${CUDAGRAPH_MODE}" \
       --reasoning-effort "${REASONING_EFFORT}" \
+      "${DSPARK_ARGS[@]}" \
       "$@"
     ;;
 

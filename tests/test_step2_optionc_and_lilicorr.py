@@ -140,8 +140,8 @@ def test_stage0_inspect_bf16_lm_head_cast_runtime() -> None:
         lm_head=lm_head,
         sample_hidden=sample_hidden,
     )
-    assert res["logit_finite"] is True
-    assert res["logit_max_abs"] > 0.0
+    assert res["logits_finite"] is True
+    assert res["nonfinite_param_count"] == 0
 
 
 # ---------------------------------------------------------------------------
