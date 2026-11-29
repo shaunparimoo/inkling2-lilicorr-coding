@@ -1887,7 +1887,14 @@ def main(argv: list[str] | None = None) -> int:
     # FP32 master weights on drafter (compute stays BF16 under CUDA autocast)
     drafter = build_drafter_module(cfg).to(device=device, dtype=torch.float32)
     if hasattr(drafter, "_maybe_init_rotary_emb"):
-        drafter._maybe_init_rotary_emb(device=device)
+        try:
+            drafter._maybe_init_rotary_emb(device=device)
+        except TypeError:
+            # transformers>=5.24 removed the `device=` kwarg from Qwen3RotaryEmbedding.__init__
+            from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+            rotary_cfg = getattr(drafter, "_rotary_config", getattr(drafter, "config", None))
+            drafter.rotary_emb = Qwen3RotaryEmbedding(config=rotary_cfg).to(device=device)
 
     if args.export_only:
         latest = find_latest_checkpoint(drive_ckpt_root, local_ckpt_root)
