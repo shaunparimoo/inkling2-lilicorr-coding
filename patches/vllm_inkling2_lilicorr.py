@@ -1168,44 +1168,64 @@ if _VLLM_AVAILABLE:
             kwargs.setdefault("architectures", ["Inkling2LiLiCorrModel"])
             super().__init__(tie_word_embeddings=False, **kwargs)
 
-    class Inkling2LiLiCorrSpeculatorConfig(DFlashSpeculatorConfig):
-        """vLLM SpeculatorConfig for ``method="lilicorr"`` on Inkling-2-Mini."""
-
-        base_method = "dflash"
-        speculator_class = (
-            "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2.Inkling2LiLiCorrSpeculator"
+    try:
+        from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config import (
+            Inkling2LiLiCorrSpeculatorConfig,
         )
-        uses_target_hidden_states = True
-        parallel_drafting = True
-        projects_context_kv = True
+    except ImportError:
 
-        @classmethod
-        def matches(cls, spec: Any) -> bool:
-            if spec.draft_model_config is None:
-                return False
-            hf_cfg = spec.draft_model_config.hf_config
-            proj = getattr(hf_cfg, "projector_type", None)
-            arch_cfg = getattr(hf_cfg, "dflash_architecture_config", None) or {}
-            if proj == "lilicorr" or arch_cfg.get("projector_type") == "lilicorr":
-                return True
-            archs = set(getattr(hf_cfg, "architectures", None) or ())
-            return bool(archs & {"Inkling2LiLiCorrModel", "LiLiCorrDraftModel"})
+        class Inkling2LiLiCorrSpeculatorConfig(DFlashSpeculatorConfig):  # type: ignore[no-redef]
+            """vLLM SpeculatorConfig for ``method="lilicorr"`` on Inkling-2-Mini."""
 
-        @classmethod
-        def adapt_draft_model_config(cls, spec: Any) -> None:
-            super().adapt_draft_model_config(spec)
-            hf_cfg = spec.draft_model_config.hf_config
-            if not getattr(hf_cfg, "eagle_aux_hidden_state_layer_ids", None):
-                taps = getattr(hf_cfg, "target_layer_ids", list(INKLING2_TAP_VISITS))
-                hf_cfg.eagle_aux_hidden_state_layer_ids = list(taps)
-            if current_platform.is_device_capability_family(120):
-                # Match Inkling2DSparkSpeculatorConfig: keep draft KV cache in BF16 on SM120.
-                if spec.kv_cache_dtype is None:
-                    spec.kv_cache_dtype = "auto"
-                elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
-                    raise ValueError(
-                        "Inkling2 LiLiCorr on SM120 requires BF16 draft KV cache."
+            base_method = "dflash"
+            speculator_class = (
+                "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2.Inkling2LiLiCorrSpeculator"
+            )
+            uses_target_hidden_states = True
+            parallel_drafting = True
+            projects_context_kv = True
+
+            @classmethod
+            def matches(cls, spec: Any) -> bool:
+                if spec.draft_model_config is None:
+                    return False
+                hf_cfg = spec.draft_model_config.hf_config
+                proj = getattr(hf_cfg, "projector_type", None)
+                dflash_cfg = getattr(hf_cfg, "dflash_config", None) or {}
+                arch_cfg = getattr(hf_cfg, "dflash_architecture_config", None) or {}
+                if (
+                    proj == "lilicorr"
+                    or dflash_cfg.get("projector_type") == "lilicorr"
+                    or arch_cfg.get("projector_type") == "lilicorr"
+                ):
+                    return True
+                archs = set(getattr(hf_cfg, "architectures", None) or ())
+                return bool(archs & {"Inkling2LiLiCorrModel", "LiLiCorrDraftModel"})
+
+            @classmethod
+            def adapt_draft_model_config(cls, spec: Any) -> None:
+                super().adapt_draft_model_config(spec)
+                hf_cfg = spec.draft_model_config.hf_config
+                dflash_cfg = dict(getattr(hf_cfg, "dflash_config", None) or {})
+                dflash_cfg.setdefault("causal", False)
+                hf_cfg.dflash_config = dflash_cfg
+                if getattr(hf_cfg, "is_causal", None) is None:
+                    hf_cfg.is_causal = False
+                if not getattr(hf_cfg, "eagle_aux_hidden_state_layer_ids", None):
+                    taps = (
+                        getattr(hf_cfg, "target_layer_ids", None)
+                        or dflash_cfg.get("target_layer_ids")
+                        or list(INKLING2_TAP_VISITS)
                     )
+                    hf_cfg.eagle_aux_hidden_state_layer_ids = list(taps)
+                if current_platform.is_device_capability_family(120):
+                    # Match Inkling2DSparkSpeculatorConfig: keep draft KV cache in BF16 on SM120.
+                    if spec.kv_cache_dtype is None:
+                        spec.kv_cache_dtype = "auto"
+                    elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
+                        raise ValueError(
+                            "Inkling2 LiLiCorr on SM120 requires BF16 draft KV cache."
+                        )
 
     class _VLLMDFlashAttention(nn.Module):
         """vLLM-paged DFlash bidirectional attention for FULL CUDA graph capture."""
@@ -1237,12 +1257,24 @@ if _VLLM_AVAILABLE:
             )
             self.q_norm = LiLiCorrRMSNorm(self.head_dim, eps=spec.rms_norm_eps)
             self.k_norm = LiLiCorrRMSNorm(self.head_dim, eps=spec.rms_norm_eps)
-            self.rotary_emb = get_rope(
-                self.head_dim,
-                rotary_dim=self.head_dim,
-                max_position=spec.max_position_embeddings,
-                base=spec.rope_theta,
-            )
+            try:
+                self.rotary_emb = get_rope(
+                    self.head_dim,
+                    max_position=spec.max_position_embeddings,
+                    rope_parameters={
+                        "rope_type": "default",
+                        "rope_theta": spec.rope_theta,
+                    },
+                    is_neox_style=True,
+                )
+            except TypeError:
+                self.rotary_emb = get_rope(
+                    self.head_dim,
+                    rotary_dim=self.head_dim,
+                    max_position=spec.max_position_embeddings,
+                    base=spec.rope_theta,
+                    is_neox_style=True,
+                )
             self.attn = Attention(
                 self.num_heads,
                 self.head_dim,
@@ -1258,11 +1290,12 @@ if _VLLM_AVAILABLE:
             slot_mapping: torch.Tensor | None,
         ) -> None:
             qkv, _ = self.qkv_proj(context_states)
-            _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q_unused, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             k = self.k_norm(k.reshape(-1, self.num_kv_heads, self.head_dim)).reshape(
                 -1, self.kv_size
             )
-            _, k = self.rotary_emb(context_positions, k, k)
+            # Pass disjoint q_unused and k so in-place CUDA RoPE never rotates k twice.
+            _, k = self.rotary_emb(context_positions, q_unused, k)
             if slot_mapping is not None and self.attn.kv_cache.numel() > 0:
                 self.attn.impl.do_kv_cache_update(
                     self.attn,
@@ -1353,8 +1386,11 @@ if _VLLM_AVAILABLE:
         def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
             """Normalized target embeddings matching ``Inkling2Model.embed_input_ids``."""
             assert self.embed_tokens is not None
-            emb = self.embed_tokens(input_ids)
-            return self.embed_norm(emb) if self.embed_norm is not None else emb
+            orig_shape = input_ids.shape
+            emb = self.embed_tokens(input_ids.reshape(-1))
+            if self.embed_norm is not None:
+                emb = self.embed_norm(emb)
+            return emb.reshape(*orig_shape, -1)
 
         def forward(
             self,

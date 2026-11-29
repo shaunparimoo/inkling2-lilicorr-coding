@@ -191,12 +191,22 @@ def test_apply_vllm_lilicorr_patch_lifecycle(tmp_path: Path) -> None:
 
     # --apply
     manifest1 = apply_patch(mock_vllm)
-    assert len(manifest1["installed_files"]) == 1
+    assert len(manifest1["installed_files"]) == 2
     assert len(manifest1["patched_files"]) == 3
+    assert (mock_vllm / "v1" / "worker" / "gpu" / "spec_decode" / "lilicorr_inkling2_config.py").exists()
     assert (mock_vllm / "v1" / "worker" / "gpu" / "spec_decode" / "lilicorr_inkling2.py").exists()
-    assert 'DFlashModelTypes = Literal["dflash", "lilicorr"]' in spec_cfg_path.read_text(encoding="utf-8")
+    patched_spec_text = spec_cfg_path.read_text(encoding="utf-8")
+    assert PATCH_MARKER in patched_spec_text
+    if "registered_speculative_methods" in orig_spec_cfg:
+        assert "_ensure_inkling2_lilicorr_registered" in patched_spec_text
+        # Must NOT pollute DFlashModelTypes when custom-method registry is present
+        assert 'DFlashModelTypes = Literal["dflash"]' in patched_spec_text
+    else:
+        assert 'DFlashModelTypes = Literal["dflash", "lilicorr"]' in patched_spec_text
     assert PATCH_MARKER in speculator_cfg_path.read_text(encoding="utf-8")
+    assert "lilicorr_inkling2_config" in speculator_cfg_path.read_text(encoding="utf-8")
     assert PATCH_MARKER in registry_path.read_text(encoding="utf-8")
+    assert "ModelRegistry.register_model" in registry_path.read_text(encoding="utf-8")
 
     # --check after apply
     chk1 = check_patch(mock_vllm)
@@ -217,10 +227,230 @@ def test_apply_vllm_lilicorr_patch_lifecycle(tmp_path: Path) -> None:
     assert speculator_cfg_path.read_text(encoding="utf-8") == orig_speculator_cfg
     assert registry_path.read_text(encoding="utf-8") == orig_registry
     assert not (mock_vllm / "v1" / "worker" / "gpu" / "spec_decode" / "lilicorr_inkling2.py").exists()
+    assert not (mock_vllm / "v1" / "worker" / "gpu" / "spec_decode" / "lilicorr_inkling2_config.py").exists()
 
     # --check after revert
     chk2 = check_patch(mock_vllm)
     assert chk2["active"] is False
+
+
+def test_vllm_lilicorr_patch_circular_import_and_registry_runtime(tmp_path: Path) -> None:
+    """Regression test for G5.2: method='lilicorr' must register during partial vllm.config init."""
+    import ast
+    import importlib
+    import types
+
+    from patches.apply_vllm_lilicorr_patch import apply_patch, check_patch, revert_patch
+
+    vllm_root = tmp_path / "vllm"
+    (vllm_root / "config").mkdir(parents=True)
+    (vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "dflash").mkdir(parents=True)
+    (vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "eagle").mkdir(parents=True)
+    (vllm_root / "model_executor" / "models").mkdir(parents=True)
+
+    if LIVE_SPEC_CONFIG.exists():
+        (vllm_root / "config" / "speculative.py").write_text(
+            LIVE_SPEC_CONFIG.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    else:
+        (vllm_root / "config" / "speculative.py").write_text(
+            "from vllm.v1.worker.gpu.spec_decode.speculator_config import (\n"
+            "    get_custom_speculator_config_class,\n"
+            "    registered_speculative_methods,\n"
+            ")\n",
+            encoding="utf-8",
+        )
+
+    (vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "speculator_config.py").write_text(
+        "_CUSTOM_METHODS = {}\n"
+        "_BUILTIN_METHODS = {'dflash': object}\n"
+        "class DraftModelSpeculatorConfig:\n"
+        "    @classmethod\n"
+        "    def adapt_draft_model_config(cls, spec):\n"
+        "        pass\n"
+        "def register_speculative_method(name, cls):\n"
+        "    if name in _BUILTIN_METHODS:\n"
+        "        raise ValueError(f'Cannot override built-in method {name!r}')\n"
+        "    _CUSTOM_METHODS[name] = cls\n"
+        "def registered_speculative_methods():\n"
+        "    return sorted(_CUSTOM_METHODS)\n"
+        "def get_custom_speculator_config_class(method):\n"
+        "    return _CUSTOM_METHODS.get(method)\n"
+        "def get_method_config_class(spec):\n"
+        "    if spec.method in _BUILTIN_METHODS:\n"
+        "        return _BUILTIN_METHODS[spec.method]\n"
+        "    raise ValueError(f'Unsupported speculative method: {spec.method!r}')\n",
+        encoding="utf-8",
+    )
+    (vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "eagle" / "config.py").write_text(
+        "def wrap_eagle_hf_config(spec, base_method):\n"
+        "    spec._wrapped_base_method = base_method\n",
+        encoding="utf-8",
+    )
+    (vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "dflash" / "config.py").write_text(
+        "from __future__ import annotations\n"
+        "from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config\n"
+        "from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculatorConfig\n"
+        "class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):\n"
+        "    base_method = 'dflash'\n"
+        "    @classmethod\n"
+        "    def adapt_draft_model_config(cls, spec):\n"
+        "        wrap_eagle_hf_config(spec, cls.base_method)\n",
+        encoding="utf-8",
+    )
+    (vllm_root / "model_executor" / "models" / "registry.py").write_text(
+        "_SPECULATIVE_DECODING_MODELS = {}\n"
+        "class _ModelRegistry:\n"
+        "    def __init__(self, models):\n"
+        "        self.models = dict(models)\n"
+        "    def register_model(self, arch, target):\n"
+        "        self.models[arch] = target\n"
+        "ModelRegistry = _ModelRegistry(_SPECULATIVE_DECODING_MODELS)\n",
+        encoding="utf-8",
+    )
+
+    apply_patch(vllm_root)
+    assert check_patch(vllm_root)["active"] is True
+
+    # Every patched & installed file must be valid Python AST.
+    for rel in (
+        "config/speculative.py",
+        "v1/worker/gpu/spec_decode/speculator_config.py",
+        "v1/worker/gpu/spec_decode/lilicorr_inkling2_config.py",
+        "v1/worker/gpu/spec_decode/lilicorr_inkling2.py",
+        "model_executor/models/registry.py",
+    ):
+        ast.parse((vllm_root / rel).read_text(encoding="utf-8"), filename=rel)
+
+    # Simulate partial vllm.config initialization (VllmConfig not yet exported).
+    saved_modules = {k: v for k, v in sys.modules.items() if k == "vllm" or k.startswith("vllm.")}
+    try:
+        for k in list(saved_modules):
+            sys.modules.pop(k, None)
+        for pkg in (
+            "vllm",
+            "vllm.config",
+            "vllm.platforms",
+            "vllm.v1",
+            "vllm.v1.worker",
+            "vllm.v1.worker.gpu",
+            "vllm.v1.worker.gpu.spec_decode",
+            "vllm.v1.worker.gpu.spec_decode.dflash",
+            "vllm.v1.worker.gpu.spec_decode.eagle",
+            "vllm.model_executor",
+            "vllm.model_executor.models",
+        ):
+            mod = types.ModuleType(pkg)
+            mod.__path__ = [str(vllm_root / Path(*pkg.split(".")[1:]))]
+            sys.modules[pkg] = mod
+
+        class _FakeSM120:
+            @staticmethod
+            def is_device_capability_family(fam: int) -> bool:
+                return fam == 120
+
+        sys.modules["vllm.platforms"].current_platform = _FakeSM120()  # type: ignore[attr-defined]
+
+        spec_mod = importlib.import_module("vllm.v1.worker.gpu.spec_decode.speculator_config")
+        assert "lilicorr" in spec_mod.registered_speculative_methods()
+        custom_cls = spec_mod.get_custom_speculator_config_class("lilicorr")
+        assert custom_cls is not None
+        assert custom_cls.base_method == "dflash"
+
+        # Mirror SpeculativeConfig.__post_init__ method resolution.
+        hf_cfg = types.SimpleNamespace(
+            architectures=["Inkling2LiLiCorrModel"],
+            projector_type="lilicorr",
+            target_layer_ids=[5, 23, 41, 48],
+            dflash_config={"target_layer_ids": [5, 23, 41, 48], "mask_token_id": 200007, "block_size": 8},
+        )
+        spec_obj = types.SimpleNamespace(
+            method="lilicorr",
+            custom_method=None,
+            kv_cache_dtype=None,
+            draft_model_config=types.SimpleNamespace(hf_config=hf_cfg),
+        )
+        assert custom_cls.matches(spec_obj) is True
+        spec_obj.custom_method = spec_obj.method
+        spec_obj.method = custom_cls.base_method
+        assert spec_mod.get_method_config_class(spec_obj) is not None
+
+        custom_cls.adapt_draft_model_config(spec_obj)
+        assert spec_obj._wrapped_base_method == "dflash"
+        assert hf_cfg.dflash_config["causal"] is False
+        assert hf_cfg.eagle_aux_hidden_state_layer_ids == [5, 23, 41, 48]
+        assert spec_obj.kv_cache_dtype == "auto"
+
+        # ModelRegistry must have lazy entries populated AFTER construction.
+        reg_mod = importlib.import_module("vllm.model_executor.models.registry")
+        assert reg_mod.ModelRegistry.models["Inkling2LiLiCorrModel"] == (
+            "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2:Inkling2LiLiCorrModel"
+        )
+        assert reg_mod.ModelRegistry.models["LiLiCorrDraftModel"] == (
+            "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2:Inkling2LiLiCorrModel"
+        )
+    finally:
+        for k in [m for m in list(sys.modules) if m == "vllm" or m.startswith("vllm.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_modules)
+        revert_patch(vllm_root)
+
+
+def test_vllm_lilicorr_patch_v1_to_v2_auto_upgrade(tmp_path: Path) -> None:
+    """Applying V2 over an existing V1 manifest must cleanly restore backups and apply V2."""
+    from patches.apply_vllm_lilicorr_patch import (
+        MANIFEST_NAME,
+        PATCH_MARKER,
+        apply_patch,
+        check_patch,
+    )
+
+    vllm_root = tmp_path / "vllm"
+    spec_path = vllm_root / "config" / "speculative.py"
+    spec_path.parent.mkdir(parents=True)
+    pristine = (
+        "from vllm.v1.worker.gpu.spec_decode.speculator_config import (\n"
+        "    get_custom_speculator_config_class,\n"
+        "    registered_speculative_methods,\n"
+        ")\n"
+        'DFlashModelTypes = Literal["dflash"]\n'
+    )
+    # Simulate an existing V1 patch + backup + manifest
+    backup_path = vllm_root / ".inkling2_lilicorr_backups" / "config" / "speculative.py"
+    backup_path.parent.mkdir(parents=True)
+    backup_path.write_text(pristine, encoding="utf-8")
+    spec_path.write_text(
+        pristine.replace(
+            'DFlashModelTypes = Literal["dflash"]',
+            'DFlashModelTypes = Literal["dflash", "lilicorr"]  # [INKLING2_LILICORR_PATCH_V1]',
+        ),
+        encoding="utf-8",
+    )
+    (vllm_root / MANIFEST_NAME).write_text(
+        json.dumps(
+            {
+                "patch_marker": "# [INKLING2_LILICORR_PATCH_V1]",
+                "vllm_root": str(vllm_root),
+                "installed_files": [],
+                "patched_files": [
+                    {
+                        "rel_path": "config/speculative.py",
+                        "backup_rel_path": ".inkling2_lilicorr_backups/config/speculative.py",
+                        "sha256": "stale",
+                    }
+                ],
+                "backup_dir": ".inkling2_lilicorr_backups",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    apply_patch(vllm_root)
+    assert check_patch(vllm_root)["active"] is True
+    updated = spec_path.read_text(encoding="utf-8")
+    assert "# [INKLING2_LILICORR_PATCH_V1]" not in updated
+    assert PATCH_MARKER in updated
+    assert 'DFlashModelTypes = Literal["dflash"]' in updated
 
 
 # ---------------------------------------------------------------------------

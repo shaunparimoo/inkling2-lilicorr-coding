@@ -24,9 +24,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-PATCH_MARKER = "# [INKLING2_LILICORR_PATCH_V1]"
+PATCH_MARKER = "# [INKLING2_LILICORR_PATCH_V2]"
 MANIFEST_NAME = ".inkling2_lilicorr_patch_manifest.json"
 SOURCE_MODULE = Path(__file__).resolve().parent / "vllm_inkling2_lilicorr.py"
+SOURCE_CONFIG_MODULE = (
+    Path(__file__).resolve().parent / "vllm_inkling2_lilicorr_config.py"
+)
 
 
 def _sha256(path: Path) -> str:
@@ -70,10 +73,48 @@ def _backup_file(path: Path, backup_dir: Path, vllm_root: Path) -> Path:
 
 
 def _patch_speculative_config(path: Path) -> bool:
-    """Add ``"lilicorr"`` to ``DFlashModelTypes`` in ``vllm/config/speculative.py``."""
+    """Ensure ``method="lilicorr"`` is accepted by ``vllm/config/speculative.py``.
+
+    On vLLM 0.34.1+ (which has ``registered_speculative_methods`` and
+    ``get_custom_speculator_config_class``), ``SpeculativeConfig._validate_method``
+    and ``SpeculativeConfig.__post_init__`` natively accept custom methods
+    registered via ``register_speculative_method("lilicorr", ...)`` and map
+    ``custom_method="lilicorr"`` -> ``method=base_method ("dflash")``. We leave
+    ``DFlashModelTypes`` untouched so custom registration never collides with
+    built-in method sets, and append an idempotent registration guard at the
+    bottom of ``speculative.py`` as a belt-and-suspenders check.
+
+    On legacy vLLM layouts without ``registered_speculative_methods``, we fall
+    back to extending ``DFlashModelTypes`` / ``SpeculativeMethod``.
+    """
     text = path.read_text(encoding="utf-8")
     if PATCH_MARKER in text:
         return False
+
+    if (
+        "registered_speculative_methods" in text
+        and "get_custom_speculator_config_class" in text
+    ):
+        snippet = f"""
+
+{PATCH_MARKER}
+def _ensure_inkling2_lilicorr_registered() -> None:
+    if "lilicorr" in registered_speculative_methods():
+        return
+    from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config import (
+        Inkling2LiLiCorrSpeculatorConfig,
+    )
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        register_speculative_method,
+    )
+
+    register_speculative_method("lilicorr", Inkling2LiLiCorrSpeculatorConfig)
+
+
+_ensure_inkling2_lilicorr_registered()
+"""
+        path.write_text(text + snippet, encoding="utf-8")
+        return True
 
     target = 'DFlashModelTypes = Literal["dflash"]'
     replacement = (
@@ -82,11 +123,11 @@ def _patch_speculative_config(path: Path) -> bool:
     if target in text:
         text = text.replace(target, replacement, 1)
     else:
-        # Fallback: append a registration import guard if literal layout differs
         anchor = "SpeculativeMethod = Literal["
         if anchor not in text:
             raise RuntimeError(
-                f"Could not find DFlashModelTypes or SpeculativeMethod in {path}"
+                f"Could not find registered_speculative_methods, DFlashModelTypes, "
+                f"or SpeculativeMethod in {path}"
             )
         text = text.replace(
             anchor,
@@ -98,7 +139,12 @@ def _patch_speculative_config(path: Path) -> bool:
 
 
 def _patch_speculator_config(path: Path) -> bool:
-    """Register ``lilicorr`` in ``vllm/v1/worker/gpu/spec_decode/speculator_config.py``."""
+    """Register ``lilicorr`` in ``vllm/v1/worker/gpu/spec_decode/speculator_config.py``.
+
+    Imports ONLY the cycle-free ``lilicorr_inkling2_config`` module (which has
+    zero ``vllm.config`` runtime imports), avoiding the circular import during
+    ``vllm.config.speculative`` initialization.
+    """
     if not path.exists():
         return False
     text = path.read_text(encoding="utf-8")
@@ -109,14 +155,20 @@ def _patch_speculator_config(path: Path) -> bool:
 
 {PATCH_MARKER}
 def _register_inkling2_lilicorr_method() -> None:
+    import logging
+
     try:
-        from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2 import (
+        if "lilicorr" in registered_speculative_methods():
+            return
+        from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2_config import (
             Inkling2LiLiCorrSpeculatorConfig,
         )
 
         register_speculative_method("lilicorr", Inkling2LiLiCorrSpeculatorConfig)
     except Exception:
-        pass
+        logging.getLogger(__name__).exception(
+            "Failed to register Inkling2 LiLiCorr speculative method."
+        )
 
 
 _register_inkling2_lilicorr_method()
@@ -126,7 +178,13 @@ _register_inkling2_lilicorr_method()
 
 
 def _patch_model_registry(path: Path) -> bool:
-    """Register ``Inkling2LiLiCorrModel`` in ``vllm/model_executor/models/registry.py``."""
+    """Register ``Inkling2LiLiCorrModel`` lazily in ``vllm/model_executor/models/registry.py``.
+
+    Calls ``ModelRegistry.register_model`` with lazy ``module:ClassName`` strings
+    (since ``ModelRegistry`` is already instantiated before the end of
+    ``registry.py``; mutating ``_SPECULATIVE_DECODING_MODELS`` after construction
+    has no effect).
+    """
     if not path.exists():
         return False
     text = path.read_text(encoding="utf-8")
@@ -136,54 +194,62 @@ def _patch_model_registry(path: Path) -> bool:
     snippet = f"""
 
 {PATCH_MARKER}
-try:
-    _SPECULATIVE_DECODING_MODELS["Inkling2LiLiCorrModel"] = (
-        "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2",
-        "Inkling2LiLiCorrModel",
-    )
-    _SPECULATIVE_DECODING_MODELS["LiLiCorrDraftModel"] = (
-        "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2",
-        "Inkling2LiLiCorrModel",
-    )
-except NameError:
+def _register_inkling2_lilicorr_models() -> None:
+    import logging
+
     try:
-        from vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2 import (
-            register_vllm_lilicorr,
+        ModelRegistry.register_model(
+            "Inkling2LiLiCorrModel",
+            "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2:Inkling2LiLiCorrModel",
+        )
+        ModelRegistry.register_model(
+            "LiLiCorrDraftModel",
+            "vllm.v1.worker.gpu.spec_decode.lilicorr_inkling2:Inkling2LiLiCorrModel",
+        )
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Failed to register Inkling2LiLiCorrModel in vLLM ModelRegistry."
         )
 
-        register_vllm_lilicorr()
-    except Exception:
-        pass
+
+_register_inkling2_lilicorr_models()
 """
     path.write_text(text + snippet, encoding="utf-8")
     return True
 
 
 def apply_patch(vllm_root: Path) -> dict[str, Any]:
-    """Apply the LiLiCorr patch idempotently with backups and a verification manifest."""
+    """Apply the LiLiCorr patch idempotently with backups and a verification manifest.
+
+    If an older patch version (e.g. V1) is currently installed, cleanly reverts
+    it to pristine backups before applying the current patch version.
+    """
     if not SOURCE_MODULE.exists():
         raise FileNotFoundError(f"Missing source module: {SOURCE_MODULE}")
+    if not SOURCE_CONFIG_MODULE.exists():
+        raise FileNotFoundError(f"Missing source config module: {SOURCE_CONFIG_MODULE}")
+
+    manifest_path = vllm_root / MANIFEST_NAME
+    if manifest_path.exists():
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+        if existing.get("patch_marker") != PATCH_MARKER:
+            revert_patch(vllm_root)
 
     backup_dir = vllm_root / ".inkling2_lilicorr_backups"
-    manifest_path = vllm_root / MANIFEST_NAME
 
-    installed_module = (
-        vllm_root / "v1" / "worker" / "gpu" / "spec_decode" / "lilicorr_inkling2.py"
-    )
-    installed_module.parent.mkdir(parents=True, exist_ok=True)
+    spec_decode_dir = vllm_root / "v1" / "worker" / "gpu" / "spec_decode"
+    spec_decode_dir.mkdir(parents=True, exist_ok=True)
+    installed_config_module = spec_decode_dir / "lilicorr_inkling2_config.py"
+    installed_module = spec_decode_dir / "lilicorr_inkling2.py"
+    shutil.copy2(SOURCE_CONFIG_MODULE, installed_config_module)
     shutil.copy2(SOURCE_MODULE, installed_module)
 
     targets = [
         (vllm_root / "config" / "speculative.py", _patch_speculative_config),
-        (
-            vllm_root
-            / "v1"
-            / "worker"
-            / "gpu"
-            / "spec_decode"
-            / "speculator_config.py",
-            _patch_speculator_config,
-        ),
+        (spec_decode_dir / "speculator_config.py", _patch_speculator_config),
         (vllm_root / "model_executor" / "models" / "registry.py", _patch_model_registry),
     ]
 
@@ -206,9 +272,13 @@ def apply_patch(vllm_root: Path) -> dict[str, Any]:
         "vllm_root": str(vllm_root),
         "installed_files": [
             {
+                "rel_path": str(installed_config_module.relative_to(vllm_root)),
+                "sha256": _sha256(installed_config_module),
+            },
+            {
                 "rel_path": str(installed_module.relative_to(vllm_root)),
                 "sha256": _sha256(installed_module),
-            }
+            },
         ],
         "patched_files": patched_files,
         "backup_dir": str(backup_dir.relative_to(vllm_root)),
