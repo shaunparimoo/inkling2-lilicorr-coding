@@ -683,7 +683,7 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
     output_dir = args.output_dir or (args.drive_root / "benchmarks" / args.arm)
     output_dir.mkdir(parents=True, exist_ok=True)
     requests_jsonl = output_dir / "requests.jsonl"
-    heartbeat_path = LOCAL_LOGS / f"benchmark_{args.arm}_heartbeat.json"
+    heartbeat_path = args.drive_root / "logs" / f"benchmark_{args.arm}_heartbeat.json"
     is_ar = args.arm == "run_a_ar"
 
     # Preflight verification before Run C: ensure vLLM LiLiCorr patch is active
