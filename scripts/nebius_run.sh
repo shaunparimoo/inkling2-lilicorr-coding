@@ -592,7 +592,7 @@ PY
         MAX_PROMPTS=78916
       fi
     fi
-    SHARD_SIZE="${SHARD_SIZE:-256}"
+    SHARD_SIZE="${SHARD_SIZE:-64}"
     USE_DSPARK="${USE_DSPARK:-1}"
     DSPARK_ARGS=()
     if [[ "${USE_DSPARK}" != "0" ]]; then
