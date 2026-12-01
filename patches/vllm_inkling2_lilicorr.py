@@ -1570,6 +1570,9 @@ if _VLLM_AVAILABLE:
             self._num_rejected = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=device
             )
+            self._step_cols = torch.arange(
+                self.num_speculative_steps, dtype=torch.int32, device=device
+            )
             self.anchor_hidden = torch.zeros(
                 self.max_num_reqs,
                 self.hidden_size,
@@ -1651,19 +1654,36 @@ if _VLLM_AVAILABLE:
                 self.draft_tokens[:num_reqs] = reranked["draft_tokens"]
                 return
 
-            # Probabilistic (T > 0) target verification path: sequentially condition
-            # each slot on the actually sampled token and write exact sparse lattice
-            # logits via vLLM's CUDA-graph-safe sampler so rejection sampling is lossless.
+            # Probabilistic (T > 0) / greedy (T = 0) target verification path:
+            # sequentially condition each slot on the actually sampled token and
+            # write exact sparse lattice logits via vLLM's CUDA-graph-safe sampler
+            # so rejection sampling is lossless. Compatible with both DraftLogitsCache
+            # (newer vLLM nightly) and raw Tensor draft_logits (older vLLM nightly).
+            draft_logits_values = (
+                self.draft_logits.values
+                if hasattr(self.draft_logits, "values")
+                else self.draft_logits
+            )
+            draft_logits_row_mapping = getattr(self.draft_logits, "row_mapping", None)
             cand_ids = reranked["candidate_ids"]  # [num_reqs, n_spec, K]
             log_start = reranked["log_start"]  # [num_reqs, K]
             log_pair = reranked["log_pair"]  # [num_reqs, n_spec - 1, K, K]
             k_cand = cand_ids.shape[-1]
-            vocab_size = self.draft_logits.shape[-1]
+            vocab_size = draft_logits_values.shape[-1]
+            logits_dtype = draft_logits_values.dtype
             idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
             sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
             valid_rows = idx_map >= 0
             safe_idx = idx_map.clamp_min(0)
             has_sample_logits = hasattr(self, "_sample_logits")
+            gumbel_sample_fn = None
+            if not has_sample_logits:
+                try:
+                    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample as _gs
+
+                    gumbel_sample_fn = _gs
+                except Exception:
+                    gumbel_sample_fn = None
 
             node = log_start
             for s in range(n_spec):
@@ -1672,7 +1692,7 @@ if _VLLM_AVAILABLE:
                     node_potentials=node.unsqueeze(1),
                     vocab_size=vocab_size,
                     unpadded_vocab_size=self.model.spec.unpadded_vocab_size,
-                ).squeeze(1).to(dtype=self.draft_logits.dtype)
+                ).squeeze(1).to(dtype=logits_dtype)
                 if has_sample_logits:
                     sampled_tok = self._sample_logits(
                         step_logits, idx_map[:, s], sample_pos[:, s], s
@@ -1683,12 +1703,38 @@ if _VLLM_AVAILABLE:
                         .long()
                         .argmax(dim=-1)
                     )
+                elif gumbel_sample_fn is not None:
+                    gumbel_kwargs: dict[str, Any] = {
+                        "apply_temperature": True,
+                        "is_drafting": True,
+                        "logits_cache": draft_logits_values,
+                        "logits_cache_col": self._step_cols[s],
+                        "use_fp64": getattr(self, "use_fp64_gumbel", False),
+                    }
+                    if draft_logits_row_mapping is not None:
+                        gumbel_kwargs["logits_cache_row_mapping"] = (
+                            draft_logits_row_mapping
+                        )
+                    sampled_tok = gumbel_sample_fn(
+                        step_logits,
+                        idx_map[:, s],
+                        self.temperature,
+                        self.seeds,
+                        sample_pos[:, s] - 1,
+                        **gumbel_kwargs,
+                    )
+                    self.draft_tokens[:num_reqs, s] = sampled_tok
+                    prev_idx = (
+                        (cand_ids[:, s, :] == sampled_tok.unsqueeze(-1))
+                        .long()
+                        .argmax(dim=-1)
+                    )
                 else:
-                    existing = self.draft_logits[safe_idx[:, s], s]
+                    existing = draft_logits_values[safe_idx[:, s], s]
                     updated = torch.where(
                         valid_rows[:, s].unsqueeze(-1), step_logits, existing
                     )
-                    self.draft_logits[safe_idx[:, s], s] = updated
+                    draft_logits_values[safe_idx[:, s], s] = updated
                     prev_idx = reranked["selected_indices"][:, s]
                     self.draft_tokens[:num_reqs, s] = reranked["draft_tokens"][:, s]
                 if s + 1 < n_spec:
