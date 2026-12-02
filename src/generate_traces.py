@@ -509,6 +509,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to prompt JSONL (defaults to coding_prompts_90_10.jsonl if present, else coding_prompts_100k.jsonl).",
     )
     parser.add_argument("--max-prompts", type=int, default=25_000, help="Total prompts to process.")
+    parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="Optional 0-based prompt index offset to skip already-attempted ranges (avoids re-running previously filtered prompts).",
+    )
     parser.add_argument("--shard-size", type=int, default=256, help="Completed prompts per atomic Parquet+zstd shard.")
     parser.add_argument("--max-tokens", type=int, default=12288, help="Max new tokens per assistant turn.")
     parser.add_argument("--max-model-len", type=int, default=16384, help="vLLM max_model_len.")
@@ -588,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     # Auto-resume from verified shards in Drive
     completed_shards, processed_ids, next_shard_idx = find_completed_shards(drive_traces_dir)
     all_prompts = _load_prompts(prompts_path, max_prompts=args.max_prompts, pilot=args.pilot)
+    if args.start_index > 0:
+        all_prompts = all_prompts[args.start_index :]
     pending_prompts = [p for p in all_prompts if p["id"] not in processed_ids]
 
     print(
