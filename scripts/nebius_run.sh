@@ -934,6 +934,256 @@ PY
     echo "=== Option 1A Showdown COMPLETE -> ${SHOWDOWN_ROOT} ==="
     ;;
 
+  g1-gate40-dryrun)
+    echo "=== Option G1 Pre-Flight: PyTorch Tests + Gate G4.0 Bit-Exact Parity + G4.2 10-Step Dry-Run + vLLM k=15 Smoke ==="
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+    pytest -q tests/test_g1_dspark_graft.py tests/test_prelaunch_fixes.py tests/test_stage4a_recipe.py tests/test_data_and_metrics.py
+
+    echo "--- [G1 Step 1/3] Gate G4.0: DSpark-3L Graft Bit-Exact Parity vs vLLM Native Kernels ---"
+    python3 scripts/verify_g40_dspark_graft.py \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --mtp-path auto \
+      --hf-cache "${EXP_ROOT}/hf_cache" \
+      --output "${EXP_ROOT}/audits/gate_g40_dspark_graft.json"
+
+    echo "--- [G1 Step 2/3] Updated Gate G4.2: 10-Step Train (5p1 frozen + 5p2 joint) + BF16 Export ---"
+    G1_DRY="${LILICORR_LOCAL_WORK}/g1_dryrun"
+    rm -rf "${G1_DRY}"
+    mkdir -p "${G1_DRY}/work"
+    LILICORR_LOCAL_WORK="${G1_DRY}/work" python3 src/train_lilicorr.py \
+      --drive-root "${G1_DRY}" \
+      --ckpt-subdir checkpoints_p1 \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 4096 \
+      --init-dspark-mtp auto \
+      --freeze-backbone \
+      --backbone-lr 0.0 \
+      --lilicorr-lr 4.0e-4 \
+      --max-prompts 1000 \
+      --epochs 1 \
+      --micro-batch-size 2 \
+      --grad-accum 8 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --max-seq-len 8192 \
+      --ckpt-every 5 \
+      --dry-run-steps 5
+
+    LILICORR_LOCAL_WORK="${G1_DRY}/work" python3 src/train_lilicorr.py \
+      --drive-root "${G1_DRY}" \
+      --ckpt-subdir checkpoints_p2 \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 4096 \
+      --init-from "${G1_DRY}/checkpoints_p1/final_lilicorr_dspark3l_b16_export" \
+      --backbone-lr 7.5e-5 \
+      --lilicorr-lr 2.5e-4 \
+      --max-prompts 1000 \
+      --epochs 1 \
+      --micro-batch-size 2 \
+      --grad-accum 8 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --max-seq-len 8192 \
+      --ckpt-every 5 \
+      --dry-run-steps 5
+
+    echo "--- [G1 Step 3/3] Live vLLM Load & k=15 Serving Smoke on Exported DSpark-3L + LiLiCorr ---"
+    python3 src/benchmark_vllm.py \
+      --drive-root "${EXP_ROOT}" \
+      --arm run_c_lilicorr \
+      --draft-model "${G1_DRY}/checkpoints_p2/final_lilicorr_dspark3l_b16_export" \
+      --k 15 \
+      --concurrency 1 \
+      --reasoning-effort high \
+      --max-tokens 1024 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --gpu-memory-utilization 0.90 \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --suites humaneval_plus \
+      --regime greedy \
+      --suite-caps humaneval_plus=2 \
+      --warmup-prompts 2 \
+      --output-dir "${G1_DRY}/vllm_k15_smoke" \
+      --manage-server
+
+    cp "${G1_DRY}/vllm_k15_smoke/summary.json" "${EXP_ROOT}/audits/gate_g42_g1_vllm_k15_smoke.json"
+    rm -rf "${G1_DRY}"
+    echo "=== Option G1 Pre-Flight (G4.0 + G4.2 + vLLM k=15 Smoke) PASSED ==="
+    ;;
+
+  g1-train)
+    echo "=== Option G1 Training on B200: Phase 1 (180 steps frozen head warmup) + Phase 2 (25K x 3 ep joint fine-tune) ==="
+    G1_P1_EXPORT="${EXP_ROOT}/checkpoints_g1_p1/final_lilicorr_dspark3l_b16_export"
+    G1_P2_EXPORT="${EXP_ROOT}/checkpoints_g1_p2/final_lilicorr_dspark3l_b16_export"
+    if [[ ! -f "${G1_P1_EXPORT}/model.safetensors" ]]; then
+      echo "--- [G1 Phase 1/2] Frozen DSpark-3L Backbone Head Warmup (180 steps, lilicorr_lr=4e-4) ---"
+      python3 src/train_lilicorr.py \
+        --drive-root "${EXP_ROOT}" \
+        --ckpt-subdir checkpoints_g1_p1 \
+        --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+        --traces-dir "${EXP_ROOT}/traces" \
+        --teacher-mode "${TEACHER_MODE}" \
+        --teacher-max-num-seqs 2 \
+        --teacher-max-num-batched-tokens 4096 \
+        --init-dspark-mtp auto \
+        --freeze-backbone \
+        --backbone-lr 0.0 \
+        --lilicorr-lr 4.0e-4 \
+        --max-prompts 25000 \
+        --epochs 2 \
+        --max-steps 180 \
+        --micro-batch-size 2 \
+        --grad-accum 32 \
+        --num-anchors 256 \
+        --lm-head-chunk-blocks 256 \
+        --dynamo-cache-limit 64 \
+        --max-seq-len 8192 \
+        --ckpt-every 60 \
+        --resume
+    else
+      echo "--- [G1 Phase 1/2] Found existing ${G1_P1_EXPORT}; skipping Phase 1 ---"
+    fi
+
+    echo "--- [G1 Phase 2/2] Joint Fine-Tune (25K x 3 ep, backbone_lr=7.5e-5, lilicorr_lr=2.5e-4, decay=6.5) ---"
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --ckpt-subdir checkpoints_g1_p2 \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 4096 \
+      --init-from "${G1_P1_EXPORT}" \
+      --backbone-lr 7.5e-5 \
+      --lilicorr-lr 2.5e-4 \
+      --max-prompts 25000 \
+      --epochs 3 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 8192 \
+      --ckpt-every 50 \
+      --resume
+    echo "=== Option G1 Training COMPLETE -> ${G1_P2_EXPORT} ==="
+    ;;
+
+  g1-eval-full)
+    G1_EXPORT="${EXP_ROOT}/checkpoints_g1_p2/final_lilicorr_dspark3l_b16_export"
+    G1_BENCH="${EXP_ROOT}/benchmarks/g1_b200"
+    mkdir -p "${G1_BENCH}"
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    echo "--- [G1 Eval 1/4] Gate G5.1 Offline Verify (30 prompts, k in {7, 11, 15}) ---"
+    python3 src/offline_verify.py \
+      --drive-root "${EXP_ROOT}" \
+      --drafter-dir "${G1_EXPORT}" \
+      --num-prompts 30 \
+      --k-values 7,11,15 \
+      --output-json "${EXP_ROOT}/audits/g1_g51_offline_verify.json"
+
+    echo "--- [G1 Eval 2/4] Fast k-Sweep Probe (k in {7, 9, 11, 13, 15} on HumanEval+[:30], T=0.0 + T=1.0) ---"
+    for k in 7 9 11 13 15; do
+      echo ">>> Probe k=${k} <<<"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${G1_EXPORT}" \
+        --k "${k}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites humaneval_plus \
+        --regime both \
+        --suite-caps humaneval_plus=30 \
+        --stochastic-reps 1 \
+        --output-dir "${G1_BENCH}/probe_k${k}" \
+        --manage-server
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-probe(k=${k}) VRAM: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: VRAM teardown failed after probe k=${k} (${vram_mib} MiB)" >&2
+          exit 1
+        fi
+      fi
+    done
+
+    BEST_K="$(python3 - "${G1_BENCH}" <<'PY'
+import json, math, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+best_k, best_score = 11, -1.0
+table = {}
+for k in (7, 9, 11, 13, 15):
+    s = json.loads((root / f"probe_k{k}" / "summary.json").read_text())["suites"]
+    tg = s["humaneval_plus_greedy"]["performance"]["decode_tps_agg"]
+    ts = s["humaneval_plus_stochastic"]["performance"]["decode_tps_agg"]
+    tau_g = s["humaneval_plus_greedy"]["spec_decode"]["tau"]
+    tau_s = s["humaneval_plus_stochastic"]["spec_decode"]["tau"]
+    score = math.sqrt(max(tg, 1e-6) * max(ts, 1e-6))
+    table[str(k)] = {"greedy_tps": round(tg, 2), "stoch_tps": round(ts, 2), "greedy_tau": round(tau_g, 4), "stoch_tau": round(tau_s, 4), "geom_tps": round(score, 2)}
+    if score > best_score:
+        best_score, best_k = score, k
+(root / "k_sweep_summary.json").write_text(json.dumps({"best_k": best_k, "results": table}, indent=2))
+print(f"[g1-eval] k-sweep summary: {json.dumps(table)} -> BEST_K={best_k}", file=sys.stderr)
+print(best_k)
+PY
+)"
+    echo "--- [G1 Eval 3/4] Locked Single-SKU B200 Showdown at k*=${BEST_K} (HE+, MBPP+[:100], GSM8K[:50]) ---"
+    python3 src/benchmark_vllm.py \
+      --drive-root "${EXP_ROOT}" \
+      --arm run_c_lilicorr \
+      --draft-model "${G1_EXPORT}" \
+      --k "${BEST_K}" \
+      --concurrency 1 \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --gpu-memory-utilization 0.90 \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --suites "humaneval_plus,mbpp_plus,ood_control" \
+      --regime both \
+      --suite-caps "mbpp_plus=100,ood_control=50" \
+      --stochastic-reps 1 \
+      --output-dir "${G1_BENCH}/run_c_g1_k${BEST_K}" \
+      --manage-server
+
+    echo "--- [G1 Eval 4/4] Compare G1 (k*=${BEST_K}) vs Archived B200 Run A & Run B + EvalPlus pass@1 ---"
+    python3 src/compare_runs.py \
+      --drive-root "${EXP_ROOT}" \
+      --run-a "${EXP_ROOT}/benchmarks/opt1a_b200/run_a_ar" \
+      --run-b "${EXP_ROOT}/benchmarks/opt1a_b200/run_b_dspark" \
+      --run-c "${G1_BENCH}/run_c_g1_k${BEST_K}" \
+      --output-md "${G1_BENCH}/comparison_report.md"
+
+    # Run EvalPlus pass@1 on greedy HE+ and MBPP+ across A, B, and C G1 (CPU, ~30-60s)
+    for arm_dir in "${EXP_ROOT}/benchmarks/opt1a_b200/run_a_ar" "${EXP_ROOT}/benchmarks/opt1a_b200/run_b_dspark" "${G1_BENCH}/run_c_g1_k${BEST_K}"; do
+      if [[ -f "${arm_dir}/humaneval_plus_greedy_samples.jsonl" && ! -f "${arm_dir}/humaneval_plus_greedy_samples_eval_results.json" ]]; then
+        evalplus.evaluate --dataset humaneval --samples "${arm_dir}/humaneval_plus_greedy_samples.jsonl" --parallel 16 || true
+      fi
+      if [[ -f "${arm_dir}/mbpp_plus_greedy_samples.jsonl" && ! -f "${arm_dir}/mbpp_plus_greedy_samples_eval_results.json" ]]; then
+        evalplus.evaluate --dataset mbpp --samples "${arm_dir}/mbpp_plus_greedy_samples.jsonl" --parallel 16 || true
+      fi
+    done
+    echo "=== Option G1 Full Evaluation COMPLETE -> ${G1_BENCH} (k*=${BEST_K}) ==="
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \

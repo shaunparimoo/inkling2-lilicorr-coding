@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import random
+import re
 import statistics
 import sys
 from collections import defaultdict
@@ -168,6 +169,62 @@ def mcnemar_exact_p_value(b_only: int, c_only: int) -> float:
     return min(1.0, 2.0 * prob)
 
 
+def _extract_gsm8k_numeric_answer(text: str) -> str:
+    """Extract canonical final numeric answer from GSM8K response text."""
+    for pat in (r"####\s*([-+]?[\d,]+\.?\d*)", r"\\boxed\{([^}]+)\}"):
+        matches = re.findall(pat, text or "")
+        if matches:
+            return matches[-1].replace(",", "").strip()
+    nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", text or "")
+    return nums[-1].replace(",", "").strip() if nums else ""
+
+
+def compute_gsm8k_answer_parity(
+    records_ref: list[dict[str, Any]],
+    records_cand: list[dict[str, Any]],
+    min_agreement: float = 0.80,
+) -> dict[str, Any]:
+    """Compute final numeric answer agreement on `ood_control` (GSM8K) greedy responses."""
+    ref_map = {
+        _record_key(r): r
+        for r in records_ref
+        if str(r.get("suite")) == "ood_control" and str(r.get("regime", "greedy")) == "greedy"
+    }
+    cand_map = {
+        _record_key(r): r
+        for r in records_cand
+        if str(r.get("suite")) == "ood_control" and str(r.get("regime", "greedy")) == "greedy"
+    }
+    shared = sorted(set(ref_map.keys()) & set(cand_map.keys()))
+    matches = 0
+    for k in shared:
+        a_ref = _extract_gsm8k_numeric_answer(str(ref_map[k].get("content_text", "")))
+        a_cand = _extract_gsm8k_numeric_answer(str(cand_map[k].get("content_text", "")))
+        if a_ref and a_ref == a_cand:
+            matches += 1
+    rate = (matches / len(shared)) if shared else 1.0
+    return {
+        "num_paired": len(shared),
+        "num_matches": matches,
+        "agreement_rate": rate,
+        "passed": (len(shared) == 0) or (rate >= min_agreement),
+    }
+
+
+def _check_summary_token_accounting(summary: dict[str, Any]) -> tuple[bool, float]:
+    """Check `token_accounting_ok` across all suites in a run's `summary.json`."""
+    suites = summary.get("suites") or {}
+    ok = True
+    max_err = 0.0
+    for s_val in suites.values():
+        if not s_val.get("token_accounting_ok", True):
+            ok = False
+        err = float(s_val.get("token_accounting_rel_err", 0.0))
+        if err < 0.999:  # Ignore AR placeholder 1.0
+            max_err = max(max_err, err)
+    return ok, max_err
+
+
 def paired_bootstrap_ci(
     values_a: list[float],
     values_b: list[float],
@@ -264,6 +321,9 @@ def render_comparison_markdown(
     parity_checks: dict[str, Any],
     padded_check: dict[str, Any],
     lilicorr_wins: bool | None,
+    *,
+    gsm8k_parity: dict[str, Any] | None = None,
+    token_accounting: dict[str, tuple[bool, float]] | None = None,
 ) -> str:
     """Render side-by-side Markdown comparison report matching Section 7.4."""
     lines = [
@@ -275,11 +335,24 @@ def render_comparison_markdown(
         f"- **Zero Padded Tokens (`>= 200058`):** {'PASS' if padded_check['passed'] else 'FAIL'} "
         f"(`violations={padded_check['violations']}`)",
     ]
+    if token_accounting:
+        for arm_lbl, (acct_ok, max_err) in token_accounting.items():
+            lines.append(
+                f"- **Token Accounting (`<= 2%`, {arm_lbl}):** {'PASS' if acct_ok else 'FAIL'} "
+                f"(`max_rel_err={100.0 * max_err:.2f}%`)"
+            )
+    if gsm8k_parity:
+        for label, g_res in gsm8k_parity.items():
+            if g_res["num_paired"] > 0:
+                lines.append(
+                    f"- **GSM8K Answer Parity ({label}):** {100.0 * g_res['agreement_rate']:.1f}% "
+                    f"({g_res['num_matches']}/{g_res['num_paired']}) — "
+                    f"{'PASS' if g_res['passed'] else 'FAIL'}"
+                )
     for label, p_res in parity_checks.items():
         lines.append(
-            f"- **Greedy `T=0.0` Exact-Match ({label}):** {100.0 * p_res['exact_match_rate']:.2f}% "
-            f"({p_res['num_exact_matches']}/{p_res['num_paired']}) — "
-            f"{'PASS (>=99%)' if p_res['passes_strict_99'] else ('PASS (>=85% gate)' if p_res['passes_gate_85'] else 'FAIL')}"
+            f"- **Greedy `T=0.0` Raw String Exact-Match ({label}, info — NVFP4 batch-verify drift):** "
+            f"{100.0 * p_res['exact_match_rate']:.2f}% ({p_res['num_exact_matches']}/{p_res['num_paired']})"
         )
     if lilicorr_wins is not None:
         lines.append(
@@ -328,18 +401,23 @@ def main(argv: list[str] | None = None) -> int:
     dir_b = args.run_b or (bench_dir / "run_b_dspark")
     dir_c = args.run_c or (bench_dir / "run_c_lilicorr")
 
-    meta_a, rec_a, _ = _load_run_dir(dir_a)
-    meta_b, rec_b, _ = _load_run_dir(dir_b)
+    meta_a, rec_a, sum_a = _load_run_dir(dir_a)
+    meta_b, rec_b, sum_b = _load_run_dir(dir_b)
     has_c = (dir_c / "run_metadata.json").exists()
-    meta_c, rec_c, _ = _load_run_dir(dir_c) if has_c else (None, [], {})
+    meta_c, rec_c, sum_c = _load_run_dir(dir_c) if has_c else (None, [], {})
 
     meta_parity = check_metadata_parity(meta_a, meta_b, meta_c)
     if not meta_parity["passed"]:
         LOGGER.error("Gate G5.3 Hardware Parity FAILED: %s", meta_parity["issues"])
 
     parity_checks = {"Run B vs Run A": compute_greedy_exact_match(rec_a, rec_b)}
+    gsm8k_parity = {"Run B vs Run A": compute_gsm8k_answer_parity(rec_a, rec_b)}
+    token_accounting = {"Run B": _check_summary_token_accounting(sum_b)}
     if has_c:
         parity_checks["Run C vs Run A"] = compute_greedy_exact_match(rec_a, rec_c)
+        gsm8k_parity["Run C vs Run A"] = compute_gsm8k_answer_parity(rec_a, rec_c)
+        gsm8k_parity["Run C vs Run B"] = compute_gsm8k_answer_parity(rec_b, rec_c)
+        token_accounting["Run C"] = _check_summary_token_accounting(sum_c)
 
     all_recs = rec_a + rec_b + rec_c
     zero_pad_ok, pad_violations = check_zero_padded_tokens(all_recs)
@@ -451,14 +529,23 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
     lilicorr_wins = (all(win_flags) and bool(win_flags)) if has_c else None
-    md = render_comparison_markdown(meta_parity, suite_rows, parity_checks, padded_check, lilicorr_wins)
+    md = render_comparison_markdown(
+        meta_parity,
+        suite_rows,
+        parity_checks,
+        padded_check,
+        lilicorr_wins,
+        gsm8k_parity=gsm8k_parity,
+        token_accounting=token_accounting,
+    )
 
     out_md = args.output_md or (bench_dir / "comparison_report.md")
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(md, encoding="utf-8")
     print(md)
 
-    if not meta_parity["passed"] or not zero_pad_ok:
+    acct_all_ok = all(ok for ok, _ in token_accounting.values())
+    if not meta_parity["passed"] or not zero_pad_ok or not acct_all_ok:
         return 1
     return 0
 

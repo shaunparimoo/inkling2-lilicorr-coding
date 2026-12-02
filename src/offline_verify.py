@@ -235,19 +235,21 @@ def verify_serving_parity(
     embed_tokens: nn.Module,
     lm_head: nn.Module,
     embed_norm: nn.Module | None = None,
-    k_values: tuple[int, ...] = (3, 5, 7),
+    k_values: tuple[int, ...] | None = None,
     ctx_len: int = 16,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Verify exact math & token-ID parity between standalone draft and vLLM serving path.
 
-    Tests arbitrary ``k`` in ``{3, 5, 7}``, asserts ``max_abs_diff <= 1e-5`` on
-    ``log_start`` / ``log_pair`` / ``node_potentials``, exact token-ID match, and
-    zero padded token IDs (``< unpadded_vocab_size``).
+    Tests ``k in (7, 11, 15)`` for ``block_size >= 16`` (or ``(3, 5, 7)`` for ``block_size == 8``),
+    asserts ``max_abs_diff <= 1e-5`` on ``log_start`` / ``log_pair`` / ``node_potentials``,
+    exact token-ID match, and zero padded token IDs (``< unpadded_vocab_size``).
     """
     device = next(drafter.parameters()).device
     dtype = next(drafter.parameters()).dtype
     spec = drafter.spec
+    if k_values is None:
+        k_values = (7, 11, 15) if spec.dflash_block_size >= 16 else (3, 5, 7)
 
     gen = torch.Generator(device="cpu").manual_seed(seed)
     ctx_taps = torch.randn(
@@ -279,14 +281,23 @@ def verify_serving_parity(
             )
 
             # Re-run the exact vLLM Inkling2LiLiCorrSpeculator._generate_draft path:
-            # pre-capped logits -> rerank_draft_tokens with embed_fn
-            mask_ids = torch.full(
-                (1, k), spec.dflash_mask_token_id, dtype=torch.long, device=device
-            )
-            q_ids = torch.cat([bonus_ids.view(1, 1), mask_ids], dim=1)
+            if spec.backbone_type == "dspark_3l":
+                anchor_emb = _embed_fn(bonus_ids.view(1, 1))
+                mask_emb = (
+                    drafter.mask_embed.to(device=device, dtype=anchor_emb.dtype)
+                    .view(1, 1, -1)
+                    .expand(1, k, -1)
+                )
+                q_embeds = torch.cat([anchor_emb, mask_emb], dim=1)
+            else:
+                mask_ids = torch.full(
+                    (1, k), spec.dflash_mask_token_id, dtype=torch.long, device=device
+                )
+                q_ids = torch.cat([bonus_ids.view(1, 1), mask_ids], dim=1)
+                q_embeds = _embed_fn(q_ids)
             draft_h, proj_ctx = drafter.forward_backbone(
                 context_target_hidden=ctx_taps,
-                query_embeds=_embed_fn(q_ids),
+                query_embeds=q_embeds,
             )
             slot_h = draft_h[:, 1 : k + 1, :]
             raw_logits = lm_head(slot_h)
@@ -564,6 +575,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--prompts-path", type=Path, default=None)
     parser.add_argument("--num-prompts", type=int, default=30)
     parser.add_argument("--k", type=int, default=7)
+    parser.add_argument(
+        "--k-values",
+        type=str,
+        default=None,
+        help="Optional comma-separated k list for multi-k G5.1 evaluation (e.g. '7,11,15')",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--model-id", type=str, default="thinkingmachines/Inkling-2-Mini")
@@ -590,8 +607,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     block_size = int(draft_cfg.get("dflash_block_size", draft_cfg.get("block_size", 8)))
-    if args.k > block_size - 1:
-        raise ValueError(f"k={args.k} exceeds dflash_block_size - 1 ({block_size - 1})")
+    if args.k_values:
+        eval_ks = tuple(int(x.strip()) for x in args.k_values.split(",") if x.strip())
+    elif block_size >= 16:
+        eval_ks = (7, 11, 15)
+    else:
+        eval_ks = (int(args.k),)
+    for k_val in eval_ks:
+        if k_val > block_size - 1:
+            raise ValueError(f"k={k_val} exceeds dflash_block_size - 1 ({block_size - 1})")
 
     if args.parity_only:
         if not isinstance(drafter, StandaloneInkling2LiLiCorrDraft):
@@ -696,56 +720,74 @@ def main(argv: list[str] | None = None) -> int:
         adapter = _VllmTeacherTargetAdapter(teacher, tap_visits)
 
         parity = verify_serving_parity(
-            drafter, embed_tokens, lm_head, embed_norm=embed_norm
+            drafter,
+            embed_tokens,
+            lm_head,
+            embed_norm=embed_norm,
+            k_values=(7, 11, 15) if block_size >= 16 else (3, 5, 7),
         )
         latency = benchmark_draft_latency(
-            drafter, embed_tokens, lm_head, embed_norm=embed_norm, k=args.k
+            drafter, embed_tokens, lm_head, embed_norm=embed_norm, k=eval_ks[-1]
         )
 
-        res_dflash = run_offline_arm(
-            adapter,
-            embed_tokens,
-            lm_head,
-            adapter,
-            drafter,
-            prompt_batches,
-            k=args.k,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            use_correlator=False,
-            device=device,
-            embed_norm=embed_norm,
-        )
-        res_lilicorr = run_offline_arm(
-            adapter,
-            embed_tokens,
-            lm_head,
-            adapter,
-            drafter,
-            prompt_batches,
-            k=args.k,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            use_correlator=True,
-            device=device,
-            embed_norm=embed_norm,
-        )
+        per_k_eval: dict[str, Any] = {}
+        for k_val in eval_ks:
+            res_df = run_offline_arm(
+                adapter,
+                embed_tokens,
+                lm_head,
+                adapter,
+                drafter,
+                prompt_batches,
+                k=k_val,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                use_correlator=False,
+                device=device,
+                embed_norm=embed_norm,
+            )
+            res_lc = run_offline_arm(
+                adapter,
+                embed_tokens,
+                lm_head,
+                adapter,
+                drafter,
+                prompt_batches,
+                k=k_val,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                use_correlator=True,
+                device=device,
+                embed_norm=embed_norm,
+            )
+            g_matches = 0
+            if args.temperature <= 0.0:
+                for seq_d, seq_l in zip(
+                    res_df["generated_sequences"], res_lc["generated_sequences"]
+                ):
+                    if seq_d == seq_l:
+                        g_matches += 1
+            g_rate = g_matches / max(1, len(prompt_batches))
+            per_k_eval[str(k_val)] = {
+                "dflash_only": {k_: v_ for k_, v_ in res_df.items() if k_ != "generated_sequences"},
+                "dflash_lilicorr": {k_: v_ for k_, v_ in res_lc.items() if k_ != "generated_sequences"},
+                "tau_gain_lilicorr_minus_dflash": round(
+                    res_lc["tau_offline"] - res_df["tau_offline"], 5
+                ),
+                "greedy_exact_match_rate": round(g_rate, 5) if args.temperature <= 0.0 else None,
+            }
 
-    greedy_exact_matches = 0
-    if args.temperature <= 0.0:
-        for seq_d, seq_l in zip(
-            res_dflash["generated_sequences"], res_lilicorr["generated_sequences"]
-        ):
-            if seq_d == seq_l:
-                greedy_exact_matches += 1
-    greedy_match_rate = greedy_exact_matches / max(1, len(prompt_batches))
+    primary_k = str(eval_ks[-1])
+    res_dflash = per_k_eval[primary_k]["dflash_only"]
+    res_lilicorr = per_k_eval[primary_k]["dflash_lilicorr"]
+    greedy_match_rate = per_k_eval[primary_k]["greedy_exact_match_rate"] or 0.0
 
-    g51_passed = (
-        bool(parity.get("passed", False))
-        and res_dflash["padded_token_violations"] == 0
-        and res_lilicorr["padded_token_violations"] == 0
-        and res_lilicorr["tau_offline"] > res_dflash["tau_offline"]
-        and (args.temperature > 0.0 or greedy_match_rate == 1.0)
+    g51_passed = bool(parity.get("passed", False)) and all(
+        v["dflash_only"]["padded_token_violations"] == 0
+        and v["dflash_lilicorr"]["padded_token_violations"] == 0
+        and v["dflash_lilicorr"]["tau_offline"] > v["dflash_only"]["tau_offline"]
+        and (args.temperature > 0.0 or v["greedy_exact_match_rate"] == 1.0)
+        for v in per_k_eval.values()
     )
 
     report = {
@@ -753,21 +795,17 @@ def main(argv: list[str] | None = None) -> int:
         "passed": g51_passed,
         "drafter_class": drafter_cls,
         "num_prompts": len(prompt_batches),
-        "k": args.k,
+        "k": eval_ks[-1],
+        "k_values": list(eval_ks),
         "temperature": args.temperature,
         "export_audit": export_audit,
         "serving_parity": parity,
         "latency_microbenchmark": latency,
-        "dflash_only": {k_: v_ for k_, v_ in res_dflash.items() if k_ != "generated_sequences"},
-        "dflash_lilicorr": {
-            k_: v_ for k_, v_ in res_lilicorr.items() if k_ != "generated_sequences"
-        },
-        "tau_gain_lilicorr_minus_dflash": round(
-            res_lilicorr["tau_offline"] - res_dflash["tau_offline"], 5
-        ),
-        "greedy_exact_match_rate": round(greedy_match_rate, 5)
-        if args.temperature <= 0.0
-        else None,
+        "per_k": per_k_eval,
+        "dflash_only": res_dflash,
+        "dflash_lilicorr": res_lilicorr,
+        "tau_gain_lilicorr_minus_dflash": per_k_eval[primary_k]["tau_gain_lilicorr_minus_dflash"],
+        "greedy_exact_match_rate": per_k_eval[primary_k]["greedy_exact_match_rate"],
     }
 
     out_path = args.output_json or (args.drive_root / "audits" / "stage5_offline_verify.json")

@@ -70,13 +70,20 @@ class Inkling2LiLiCorrSpeculatorConfig(DFlashSpeculatorConfig):
             )
             hf_cfg.eagle_aux_hidden_state_layer_ids = list(taps)
 
-        # Match Inkling2DSparkSpeculatorConfig: keep draft KV cache in BF16 on SM120.
+        # Match Inkling2DSparkSpeculatorConfig: keep draft KV cache in BF16 on SM120
+        # and whenever using the DSpark-3L backbone (whose unnormalized K/V should stay BF16).
         from vllm.platforms import current_platform
 
-        if current_platform.is_device_capability_family(120):
+        backbone_type = (
+            getattr(hf_cfg, "backbone_type", None)
+            or dflash_cfg.get("backbone_type")
+            or (getattr(hf_cfg, "dflash_architecture_config", None) or {}).get("backbone_type")
+            or "dflash"
+        )
+        if backbone_type == "dspark_3l" or current_platform.is_device_capability_family(120):
             if spec.kv_cache_dtype is None:
                 spec.kv_cache_dtype = "auto"
             elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
                 raise ValueError(
-                    "Inkling2 LiLiCorr on SM120 requires BF16 draft KV cache."
+                    "Inkling2 LiLiCorr (dspark_3l / SM120) requires BF16 draft KV cache."
                 )

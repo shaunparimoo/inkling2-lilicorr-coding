@@ -643,6 +643,9 @@ class Inkling2LiLiCorrSpec:
     lilicorr_logit_scale: float = 8.0
     lilicorr_vector_eps: float = 1.0e-4
     fc_bias: bool = False
+    backbone_type: str = "dflash"
+    local_layer_ids: tuple[int, ...] = ()
+    sliding_window_size: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -708,6 +711,9 @@ class Inkling2LiLiCorrSpec:
             lilicorr_logit_scale=float(_get("lilicorr_logit_scale", 8.0)),
             lilicorr_vector_eps=float(_get("lilicorr_vector_eps", 1.0e-4)),
             fc_bias=bool(_get("fc_bias", False)),
+            backbone_type=str(_get("backbone_type", "dflash")),
+            local_layer_ids=tuple(int(i) for i in (_get("local_layer_ids", ()) or ())),
+            sliding_window_size=int(_get("sliding_window_size", 0) or 0),
         )
 
     @classmethod
@@ -859,8 +865,116 @@ class _StandaloneDFlashLayer(nn.Module):
         return residual + self.mlp(x)
 
 
+class _StandaloneDSparkAttention(nn.Module):
+    """Exact PyTorch replica of ``Inkling2DraftSelfAttention`` (separate ctx KV + SWA)."""
+
+    def __init__(self, spec: Inkling2LiLiCorrSpec, is_local: bool) -> None:
+        super().__init__()
+        self.num_heads = spec.num_attention_heads
+        self.num_kv_heads = spec.num_key_value_heads
+        self.head_dim = spec.head_dim
+        self.num_kv_groups = self.num_heads // self.num_kv_heads
+        self.is_local = is_local
+        self.sliding_window_size = int(spec.sliding_window_size) if is_local else 0
+
+        self.q_proj = nn.Linear(spec.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(spec.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(spec.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.k_proj_ctx = nn.Linear(spec.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj_ctx = nn.Linear(spec.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, spec.hidden_size, bias=False)
+        self.q_norm = LiLiCorrRMSNorm(self.head_dim, eps=spec.rms_norm_eps)
+        self.k_norm = LiLiCorrRMSNorm(self.head_dim, eps=spec.rms_norm_eps)
+        self.k_norm_ctx = LiLiCorrRMSNorm(self.head_dim, eps=spec.rms_norm_eps)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        context_hidden: torch.Tensor,
+        q_cos: torch.Tensor,
+        q_sin: torch.Tensor,
+        ctx_cos: torch.Tensor,
+        ctx_sin: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, q_len, _ = hidden_states.shape
+        ctx_len = context_hidden.shape[1]
+
+        if self.is_local and self.sliding_window_size > 0 and ctx_len > self.sliding_window_size:
+            context_hidden = context_hidden[:, -self.sliding_window_size :, :]
+            ctx_cos = ctx_cos[:, :, -self.sliding_window_size :, :]
+            ctx_sin = ctx_sin[:, :, -self.sliding_window_size :, :]
+            ctx_len = context_hidden.shape[1]
+
+        q = self.q_norm(
+            self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim)
+        ).transpose(1, 2)
+        k_q = self.k_norm(
+            self.k_proj(hidden_states).view(bsz, q_len, self.num_kv_heads, self.head_dim)
+        ).transpose(1, 2)
+        v_q = self.v_proj(hidden_states).view(
+            bsz, q_len, self.num_kv_heads, self.head_dim
+        ).transpose(1, 2)
+
+        k_ctx = self.k_norm_ctx(
+            self.k_proj_ctx(context_hidden).view(
+                bsz, ctx_len, self.num_kv_heads, self.head_dim
+            )
+        ).transpose(1, 2)
+        v_ctx = self.v_proj_ctx(context_hidden).view(
+            bsz, ctx_len, self.num_kv_heads, self.head_dim
+        ).transpose(1, 2)
+
+        q = _apply_rotary_pos_emb(q, q_cos, q_sin)
+        k_q = _apply_rotary_pos_emb(k_q, q_cos, q_sin)
+        k_ctx = _apply_rotary_pos_emb(k_ctx, ctx_cos, ctx_sin)
+
+        k = torch.cat([k_ctx, k_q], dim=2)
+        v = torch.cat([v_ctx, v_q], dim=2)
+        if self.num_kv_groups > 1:
+            k = k.repeat_interleave(self.num_kv_groups, dim=1)
+            v = v.repeat_interleave(self.num_kv_groups, dim=1)
+
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.num_heads * self.head_dim)
+        return self.o_proj(out)
+
+
+class _StandaloneDSparkLayer(nn.Module):
+    def __init__(self, spec: Inkling2LiLiCorrSpec, is_local: bool) -> None:
+        super().__init__()
+        self.input_layernorm = LiLiCorrRMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
+        self.post_attention_layernorm = LiLiCorrRMSNorm(
+            spec.hidden_size, eps=spec.rms_norm_eps
+        )
+        self.dflare_norm = LiLiCorrRMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
+        self.self_attn = _StandaloneDSparkAttention(spec, is_local=is_local)
+        self.mlp = _StandaloneDFlashMLP(spec)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        context_hidden: torch.Tensor,
+        q_cos: torch.Tensor,
+        q_sin: torch.Tensor,
+        ctx_cos: torch.Tensor,
+        ctx_sin: torch.Tensor,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        h = self.self_attn(
+            self.input_layernorm(hidden_states),
+            context_hidden,
+            q_cos,
+            q_sin,
+            ctx_cos,
+            ctx_sin,
+        )
+        hidden_states = residual + h
+        residual = hidden_states
+        return residual + self.mlp(self.post_attention_layernorm(hidden_states))
+
+
 class StandaloneInkling2LiLiCorrDraft(nn.Module):
-    """Standalone pure-PyTorch DFlash + LiLiCorr draft model matching ModelOpt keys.
+    """Standalone pure-PyTorch DFlash (5L) or DSpark (3L) + LiLiCorr draft model.
 
     Used by Gate G5.1 ``src/offline_verify.py`` and CPU parity tests to verify exact
     numerical equivalence against the vLLM serving path.
@@ -870,13 +984,29 @@ class StandaloneInkling2LiLiCorrDraft(nn.Module):
         super().__init__()
         self.spec = spec
         num_taps = len(spec.target_layer_ids)
-        self.fc = nn.Linear(
-            num_taps * spec.hidden_size, spec.hidden_size, bias=spec.fc_bias
-        )
-        self.hidden_norm = LiLiCorrRMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
-        self.layers = nn.ModuleList(
-            [_StandaloneDFlashLayer(spec) for _ in range(spec.num_hidden_layers)]
-        )
+        if spec.backbone_type == "dspark_3l":
+            local_set = set(spec.local_layer_ids)
+            self.fuse_weight = nn.Parameter(
+                torch.zeros(spec.num_hidden_layers + 1, num_taps)
+            )
+            self.mask_embed = nn.Parameter(torch.zeros(spec.hidden_size))
+            self.anchor_dflare_norm = LiLiCorrRMSNorm(
+                spec.hidden_size, eps=spec.rms_norm_eps
+            )
+            self.layers = nn.ModuleList(
+                [
+                    _StandaloneDSparkLayer(spec, is_local=(i in local_set))
+                    for i in range(spec.num_hidden_layers)
+                ]
+            )
+        else:
+            self.fc = nn.Linear(
+                num_taps * spec.hidden_size, spec.hidden_size, bias=spec.fc_bias
+            )
+            self.hidden_norm = LiLiCorrRMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
+            self.layers = nn.ModuleList(
+                [_StandaloneDFlashLayer(spec) for _ in range(spec.num_hidden_layers)]
+            )
         self.norm = LiLiCorrRMSNorm(spec.hidden_size, eps=spec.rms_norm_eps)
         self.lilicorr = LiLiCorrHead(
             model_hidden_size=spec.hidden_size,
@@ -892,7 +1022,18 @@ class StandaloneInkling2LiLiCorrDraft(nn.Module):
             logit_scale=spec.lilicorr_logit_scale,
         )
 
+    def mix_taps(
+        self, target_hidden: torch.Tensor, row: int, norm: LiLiCorrRMSNorm
+    ) -> torch.Tensor:
+        alpha = F.softmax(self.fuse_weight.float(), dim=-1)[row]
+        num_taps = len(self.spec.target_layer_ids)
+        taps = target_hidden.view(*target_hidden.shape[:-1], num_taps, self.spec.hidden_size)
+        mixed = (taps.float() * alpha.view(*([1] * (taps.ndim - 2)), num_taps, 1)).sum(dim=-2)
+        return norm(mixed).to(dtype=target_hidden.dtype)
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        if self.spec.backbone_type == "dspark_3l":
+            return self.mix_taps(target_hidden, -1, self.anchor_dflare_norm)
         return self.hidden_norm(self.fc(target_hidden))
 
     def forward_backbone(
@@ -903,20 +1044,12 @@ class StandaloneInkling2LiLiCorrDraft(nn.Module):
         context_positions: torch.Tensor | None = None,
         query_positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run DFlash feature fusion + bidirectional cross-attention backbone.
-
-        Args:
-            context_target_hidden: Concatenated 4-tap hidden states ``[B, S_ctx, 4*H]``.
-            query_embeds: ``[B, k+1, H]`` (position 0 = bonus token, ``1..k`` = mask).
-        Returns:
-            ``(draft_hidden [B, k+1, H], projected_context [B, S_ctx, H])``.
-        """
+        """Run DFlash/DSpark feature fusion + bidirectional cross-attention backbone."""
         bsz, ctx_len, _ = context_target_hidden.shape
         q_len = query_embeds.shape[1]
         device = query_embeds.device
         dtype = query_embeds.dtype
 
-        projected_ctx = self.project_target_hidden(context_target_hidden)
         if context_positions is None:
             context_positions = (
                 torch.arange(ctx_len, device=device).unsqueeze(0).expand(bsz, -1)
@@ -935,6 +1068,16 @@ class StandaloneInkling2LiLiCorrDraft(nn.Module):
         )
 
         x = query_embeds
+        if self.spec.backbone_type == "dspark_3l":
+            for i, layer in enumerate(self.layers):
+                ctx_i = self.mix_taps(context_target_hidden, i, layer.dflare_norm).to(dtype=dtype)
+                x = layer(x, ctx_i, q_cos, q_sin, ctx_cos, ctx_sin)
+            projected_ctx = self.mix_taps(
+                context_target_hidden, -1, self.anchor_dflare_norm
+            ).to(dtype=dtype)
+            return self.norm(x), projected_ctx
+
+        projected_ctx = self.project_target_hidden(context_target_hidden)
         for layer in self.layers:
             x = layer(x, projected_ctx, q_cos, q_sin, ctx_cos, ctx_sin)
         return self.norm(x), projected_ctx
@@ -969,11 +1112,20 @@ class StandaloneInkling2LiLiCorrDraft(nn.Module):
             emb = embed_tokens(token_ids)
             return embed_norm(emb) if embed_norm is not None else emb
 
-        mask_ids = torch.full(
-            (bsz, k), self.spec.dflash_mask_token_id, dtype=torch.long, device=device
-        )
-        query_ids = torch.cat([bonus_token_ids.view(bsz, 1).long(), mask_ids], dim=1)
-        query_embeds = _embed_fn(query_ids)
+        if self.spec.backbone_type == "dspark_3l":
+            anchor_emb = _embed_fn(bonus_token_ids.view(bsz, 1).long())
+            mask_emb = (
+                self.mask_embed.to(device=device, dtype=anchor_emb.dtype)
+                .view(1, 1, -1)
+                .expand(bsz, k, -1)
+            )
+            query_embeds = torch.cat([anchor_emb, mask_emb], dim=1)
+        else:
+            mask_ids = torch.full(
+                (bsz, k), self.spec.dflash_mask_token_id, dtype=torch.long, device=device
+            )
+            query_ids = torch.cat([bonus_token_ids.view(bsz, 1).long(), mask_ids], dim=1)
+            query_embeds = _embed_fn(query_ids)
 
         draft_hidden, projected_ctx = self.forward_backbone(
             context_target_hidden=context_target_hidden,
@@ -1427,8 +1579,117 @@ if _VLLM_AVAILABLE:
                 x = layer(positions, x)
             return self.norm(x)
 
+    class _VLLMDSpark3LDecoder(nn.Module):
+        """Native vLLM SM100 DSpark-3L backbone (FA4 + SWA-1024 + fused FlashInfer/Triton ops).
+
+        Reuses ``Inkling2DraftLayer``, ``_RMSNorm``, ``all_reduce_add_rmsnorm``, and
+        ``mix_rmsnorm`` directly from ``vllm.models.inkling2.nvidia.dspark`` so our grafted
+        DSpark-3L + LiLiCorr model inherits Bundled DSpark's full SM100 kernel speed across
+        any ``k in {3, 5, 7, 9, 11, 13, 15}`` (``draft_block_size = k + 1 <= 21``).
+        """
+
+        def __init__(
+            self,
+            spec: Inkling2LiLiCorrSpec,
+            *,
+            draft_block_size: int,
+            max_model_len: int,
+            prefix: str,
+        ) -> None:
+            super().__init__()
+            from types import SimpleNamespace
+
+            from vllm.models.inkling2.nvidia.dspark import (
+                Inkling2DraftLayer,
+                _RMSNorm,
+                all_reduce_add_rmsnorm,
+            )
+            from vllm.models.inkling2.nvidia.ops.dspark import mix_rmsnorm
+
+            self.spec = spec
+            self.draft_block_size = int(draft_block_size)
+            self._all_reduce_add_rmsnorm = all_reduce_add_rmsnorm
+            self._mix_rmsnorm = mix_rmsnorm
+
+            dspark_cfg = SimpleNamespace(
+                hidden_size=spec.hidden_size,
+                num_hidden_layers=spec.num_hidden_layers,
+                num_attention_heads=spec.num_attention_heads,
+                num_key_value_heads=spec.num_key_value_heads,
+                head_dim=spec.head_dim,
+                intermediate_size=spec.intermediate_size,
+                rms_norm_eps=spec.rms_norm_eps,
+                rope_theta=spec.rope_theta,
+                local_layer_ids=list(spec.local_layer_ids),
+                sliding_window_size=spec.sliding_window_size,
+                draft_block_size=self.draft_block_size,
+                target_layer_ids=list(spec.target_layer_ids),
+            )
+            local_set = set(spec.local_layer_ids)
+            self.layers = nn.ModuleList(
+                [
+                    Inkling2DraftLayer(
+                        dspark_cfg, i in local_set, f"{prefix}.layers.{i}"
+                    )
+                    for i in range(spec.num_hidden_layers)
+                ]
+            )
+            self.norm = _RMSNorm(spec.hidden_size, spec.rms_norm_eps)
+            self.anchor_dflare_norm = _RMSNorm(spec.hidden_size, spec.rms_norm_eps)
+            self.fuse_weight = nn.Parameter(
+                torch.zeros(spec.num_hidden_layers + 1, len(spec.target_layer_ids)),
+                requires_grad=False,
+            )
+            self.mask_embed = nn.Parameter(
+                torch.zeros(spec.hidden_size), requires_grad=False
+            )
+            self.register_buffer(
+                "fuse_alpha", torch.empty_like(self.fuse_weight), persistent=False
+            )
+            self.cos_sin_cache = get_rope(
+                spec.head_dim,
+                max_position=max_model_len,
+                rope_parameters={"rope_type": "default", "rope_theta": spec.rope_theta},
+                dtype=torch.float32,
+            ).cos_sin_cache
+            self.embed_tokens: nn.Module | None = None
+            self.embed_norm: nn.Module | None = None
+
+        def mix(self, features: torch.Tensor, row: int, norm: Any) -> torch.Tensor:
+            targets = features.view(features.shape[0], -1, self.spec.hidden_size)
+            return self._mix_rmsnorm(targets, self.fuse_alpha[row], norm.weight, norm.eps)
+
+        def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+            assert self.embed_tokens is not None
+            orig_shape = input_ids.shape
+            emb = self.embed_tokens(input_ids.reshape(-1))
+            if self.embed_norm is not None:
+                emb = self.embed_norm(emb)
+            return emb.reshape(*orig_shape, -1)
+
+        def embed_block(self, input_ids: torch.Tensor) -> torch.Tensor:
+            assert self.embed_tokens is not None and self.embed_norm is not None
+            block = self.draft_block_size
+            ids = input_ids.view(-1, block)
+            x = self.mask_embed.expand(ids.shape[0], block, -1).clone()
+            x[:, 0] = self.embed_norm(self.embed_tokens(ids[:, 0].contiguous()))
+            return x.view(-1, self.spec.hidden_size)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            inputs_embeds: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            x = self.embed_block(input_ids) if inputs_embeds is None else inputs_embeds
+            residual = None
+            for layer in self.layers:
+                x, residual = layer(positions, x, residual, self.cos_sin_cache)
+            assert residual is not None
+            return self._all_reduce_add_rmsnorm(x, residual, self.norm)
+
     class Inkling2LiLiCorrModel(nn.Module):
-        """vLLM draft model implementing DFlash backbone + LiLiCorr 2-layer lattice head."""
+        """vLLM draft model implementing DFlash (5L) or DSpark (3L) backbone + LiLiCorr head."""
 
         speculator_config_class = Inkling2LiLiCorrSpeculatorConfig
         has_own_embed_tokens = False
@@ -1439,6 +1700,8 @@ if _VLLM_AVAILABLE:
             (".q_proj.", ".qkv_proj.", "q"),
             (".k_proj.", ".qkv_proj.", "k"),
             (".v_proj.", ".qkv_proj.", "v"),
+            (".k_proj_ctx.", ".kv_proj_ctx.", 0),
+            (".v_proj_ctx.", ".kv_proj_ctx.", 1),
             (".gate_proj.", ".gate_up_proj.", 0),
             (".up_proj.", ".gate_up_proj.", 1),
         )
@@ -1452,6 +1715,7 @@ if _VLLM_AVAILABLE:
             )
             self.spec = Inkling2LiLiCorrSpec.from_dict(raw_dict)
             self.config = hf_cfg
+            self.is_dspark_3l = self.spec.backbone_type == "dspark_3l"
 
             num_spec = vllm_config.speculative_config.num_speculative_tokens
             if not (1 <= num_spec <= self.spec.dflash_block_size - 1):
@@ -1460,7 +1724,15 @@ if _VLLM_AVAILABLE:
                     f"{self.spec.dflash_block_size - 1}, got {num_spec}."
                 )
 
-            self.model = _VLLMDFlashDecoder(self.spec, f"{prefix}model")
+            if self.is_dspark_3l:
+                self.model: nn.Module = _VLLMDSpark3LDecoder(
+                    self.spec,
+                    draft_block_size=num_spec + 1,
+                    max_model_len=vllm_config.model_config.max_model_len,
+                    prefix=f"{prefix}model",
+                )
+            else:
+                self.model = _VLLMDFlashDecoder(self.spec, f"{prefix}model")
             self.lilicorr = LiLiCorrHead(
                 model_hidden_size=self.spec.hidden_size,
                 hidden_size=self.spec.lilicorr_hidden_size,
@@ -1476,10 +1748,18 @@ if _VLLM_AVAILABLE:
             )
             self.lm_head: nn.Module | None = None
 
+        @torch.no_grad()
+        def refresh_derived_weights(self) -> None:
+            if self.is_dspark_3l:
+                self.model.fuse_alpha.copy_(
+                    torch.softmax(self.model.fuse_weight.float(), dim=-1)
+                )
+
         def attach_target(self, target_model: nn.Module) -> None:
-            """Share the target's ``embed_norm`` (matching ``Inkling2DSparkModel.attach_target``)."""
+            """Share the target's ``embed_norm`` and refresh derived DSpark buffers."""
             target_inner = getattr(target_model, "model", target_model)
             self.model.embed_norm = getattr(target_inner, "embed_norm", None)
+            self.refresh_derived_weights()
 
         def get_draft_kv_cache_layer_names(self) -> list[str]:
             return [layer.self_attn.attn.layer_name for layer in self.model.layers]
@@ -1488,7 +1768,14 @@ if _VLLM_AVAILABLE:
             return [False] * len(self.model.layers)
 
         def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            if self.is_dspark_3l:
+                return hidden_states
             return self.model.hidden_norm(self.model.fc(hidden_states))
+
+        def compute_anchor_hidden(self, rows: torch.Tensor) -> torch.Tensor:
+            if self.is_dspark_3l:
+                return self.model.mix(rows, -1, self.model.anchor_dflare_norm)
+            return rows
 
         def precompute_and_store_context_kv(
             self,
@@ -1501,9 +1788,15 @@ if _VLLM_AVAILABLE:
                     slots = context_slot_mappings[i]
                 else:
                     slots = context_slot_mappings
-                layer.self_attn.store_context_kv(
-                    context_states, context_positions, slots
-                )
+                if self.is_dspark_3l:
+                    ctx_i = self.model.mix(context_states, i, layer.dflare_norm)
+                    layer.self_attn.store_context_kv(
+                        ctx_i, context_positions, self.model.cos_sin_cache, slots
+                    )
+                else:
+                    layer.self_attn.store_context_kv(
+                        context_states, context_positions, slots
+                    )
 
         def forward(
             self,
@@ -1572,6 +1865,22 @@ if _VLLM_AVAILABLE:
         def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
             super().__init__(vllm_config, device)
             assert not self.sample_from_anchor
+            hf_cfg = self.draft_model_config.hf_config
+            raw_dict = (
+                hf_cfg.to_dict() if hasattr(hf_cfg, "to_dict") else vars(hf_cfg)
+            )
+            draft_spec = Inkling2LiLiCorrSpec.from_dict(raw_dict)
+            self._is_dspark_3l = draft_spec.backbone_type == "dspark_3l"
+            if self._is_dspark_3l:
+                # Match Inkling2DSparkSpeculator: store raw 4-tap target features eagerly;
+                # each draft layer mixes them via mix_rmsnorm inside the FULL CUDA graph.
+                self.hidden_states = torch.zeros(
+                    self.max_num_tokens,
+                    len(draft_spec.target_layer_ids) * draft_spec.hidden_size,
+                    dtype=self.dtype,
+                    device=device,
+                )
+                self._aux_staging = None
             self._num_rejected = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=device
             )
@@ -1615,7 +1924,8 @@ if _VLLM_AVAILABLE:
             assert num_rejected is not None
             ends = query_start_loc[1 : num_reqs + 1] - num_rejected[:num_reqs]
             anchor_idx = (ends - 1).clamp_min(0).long()
-            self.anchor_hidden[:num_reqs].copy_(self.hidden_states[anchor_idx])
+            rows = self.hidden_states[anchor_idx]
+            self.anchor_hidden[:num_reqs].copy_(self.model.compute_anchor_hidden(rows))
 
         def _generate_draft(
             self,

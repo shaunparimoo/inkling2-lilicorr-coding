@@ -1,0 +1,74 @@
+# Option G1: Pre-trained DSpark-3L Backbone (mtp.safetensors) + 2L 1024-dim LiLiCorrHead, block_size=16
+# Goal: Beat Bundled DSpark on both tau and wall-clock Decode TPS on NVIDIA B200 SM100.
+
+experiment:
+  name: inkling2-mini-dspark3l-lilicorr-b16
+  seed: 42
+
+target_model:
+  model_name_or_path: thinkingmachines/Inkling-2-Mini
+  hidden_size: 2304
+  vocab_size: 201024
+  unpadded_vocab_size: 200058
+  final_logit_softcapping: 30.0
+  target_layer_ids: [5, 23, 41, 48]
+
+drafter:
+  backbone_type: dspark_3l
+  num_draft_layers: 3
+  num_attention_heads: 24
+  num_key_value_heads: 8
+  head_dim: 128
+  intermediate_size: 9216
+  local_layer_ids: [0, 2]
+  sliding_window_size: 1024
+  rms_norm_eps: 1.0e-6
+  rope_theta: 1000000.0
+  max_position_embeddings: 1048576
+  dflash_block_size: 16
+  num_speculative_tokens: 15
+  dflash_mask_token_id: 200007
+  projector_type: lilicorr
+  dflash_architecture_config:
+    projector_type: lilicorr
+    lilicorr_candidate_topk: 8
+    lilicorr_hidden_size: 1024
+    lilicorr_factor_dim: 1024
+    lilicorr_num_layers: 2
+    lilicorr_num_heads: 8
+    lilicorr_mlp_ratio: 2.0
+    lilicorr_logit_scale: 8.0
+    lilicorr_vector_eps: 1.0e-4
+
+data:
+  max_seq_len: 8192
+  teacher_max_model_len: 16384
+  window_mode: prefix_tail_50_50
+
+loss:
+  dflash_loss_decay_factor: 6.5
+  dflash_lilicorr_w_ce: 0.125
+  dflash_lilicorr_w_margin: 0.125
+  dflash_lilicorr_w_pen: 0.25
+  dflash_lilicorr_margin: 2.0
+  lm_head_chunk_blocks: 256
+
+optimizer:
+  # Phase 2 joint fine-tune defaults (Phase 1 overrides via --freeze-backbone --lilicorr-lr 4e-4)
+  lr: 7.5e-5
+  weight_decay: 0.0
+  lilicorr_lr: 2.5e-4
+  lilicorr_weight_decay: 0.01
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  warmup_ratio: 0.04
+  min_lr_ratio: 0.1
+  max_grad_norm: 1.0
+
+training:
+  grad_checkpoint: false
+  soft_stop_hours: 20.0
+
+checkpointing:
+  limit: 2
+  export_dir_name: final_lilicorr_dspark3l_b16_export
