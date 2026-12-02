@@ -18,7 +18,7 @@ def test_g1_k_values_and_gsm8k_parity_gate() -> None:
     from src.benchmark_vllm import VALID_LILICORR_K_VALUES
     from src.compare_runs import compute_gsm8k_answer_parity, render_comparison_markdown
 
-    assert VALID_LILICORR_K_VALUES == (3, 5, 7, 9, 11, 13, 15)
+    assert VALID_LILICORR_K_VALUES == (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 
     recs_a = [
         {"suite": "ood_control", "task_id": "gsm8k/0", "regime": "greedy", "content_text": "So #### 42"},

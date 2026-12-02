@@ -1289,6 +1289,200 @@ PY
     echo "=== Option G1 Fast Serving Evaluation COMPLETE -> ${G1_FAST_BENCH} (k*=${BEST_K}) ==="
     ;;
 
+  g1-train-79k)
+    G1_P1_EXPORT="${EXP_ROOT}/checkpoints_g1_p1/final_lilicorr_dspark3l_b16_export"
+    G1_79K_EXPORT="${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export"
+    if [[ ! -f "${G1_P1_EXPORT}/model.safetensors" ]]; then
+      echo "ERROR: Missing Phase 1 warm-start export at ${G1_P1_EXPORT}" >&2
+      exit 1
+    fi
+    echo "=== Option G1-79K Phase 2 Joint Fine-Tune (79K uncapped x 2 ep, backbone_lr=7.5e-5, lilicorr_lr=2.5e-4, decay=6.5) ==="
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --ckpt-subdir checkpoints_g1_79k_p2 \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 4096 \
+      --init-from "${G1_P1_EXPORT}" \
+      --backbone-lr 7.5e-5 \
+      --lilicorr-lr 2.5e-4 \
+      --max-prompts 80000 \
+      --epochs 2 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 8192 \
+      --ckpt-every 50 \
+      --resume
+    echo "=== Option G1-79K Training COMPLETE -> ${G1_79K_EXPORT} ==="
+    ;;
+
+  g1-eval-79k)
+    G1_79K_EXPORT="${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export"
+    G1_79K_BENCH="${EXP_ROOT}/benchmarks/g1_79k_b200"
+    mkdir -p "${G1_79K_BENCH}"
+    export LILICORR_FAST_SERVING=1
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    echo "--- [G1-79K Eval 1/5] Gate G5.1 Offline Verify (30 prompts, k in {7, 11, 15}) ---"
+    python3 src/offline_verify.py \
+      --drive-root "${EXP_ROOT}" \
+      --drafter-dir "${G1_79K_EXPORT}" \
+      --num-prompts 30 \
+      --k-values 7,11,15 \
+      --output-json "${EXP_ROOT}/audits/g1_79k_g51_offline_verify.json"
+
+    echo "--- [G1-79K Eval 2/5] Fast k-Sweep Probe (k in {7, 8, 9, 11} on HumanEval+[:30], T=0.0 + T=1.0) ---"
+    for k in 7 8 9 11; do
+      echo ">>> 79K Probe k=${k} <<<"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${G1_79K_EXPORT}" \
+        --k "${k}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites humaneval_plus \
+        --regime both \
+        --suite-caps humaneval_plus=30 \
+        --stochastic-reps 1 \
+        --output-dir "${G1_79K_BENCH}/probe_k${k}" \
+        --manage-server
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-79K-probe(k=${k}) VRAM: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: VRAM teardown failed after 79K probe k=${k} (${vram_mib} MiB)" >&2
+          exit 1
+        fi
+      fi
+    done
+
+    read -r BEST_K_FIXED BEST_K_GREEDY BEST_K_STOCH <<< "$(python3 - "${G1_79K_BENCH}" <<'PY'
+import json, math, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+best_fixed, best_fixed_score = 11, -1.0
+best_greedy, best_greedy_tps = 11, -1.0
+best_stoch, best_stoch_tps = 7, -1.0
+table = {}
+for k in (7, 8, 9, 11):
+    s = json.loads((root / f"probe_k{k}" / "summary.json").read_text())["suites"]
+    tg = s["humaneval_plus_greedy"]["performance"]["decode_tps_agg"]
+    ts = s["humaneval_plus_stochastic"]["performance"]["decode_tps_agg"]
+    tau_g = s["humaneval_plus_greedy"]["spec_decode"]["tau"]
+    tau_s = s["humaneval_plus_stochastic"]["spec_decode"]["tau"]
+    score = math.sqrt(max(tg, 1e-6) * max(ts, 1e-6))
+    table[str(k)] = {
+        "greedy_tps": round(tg, 2),
+        "stoch_tps": round(ts, 2),
+        "greedy_tau": round(tau_g, 4),
+        "stoch_tau": round(tau_s, 4),
+        "greedy_ms_step": round(1000.0 * tau_g / max(tg, 1e-6), 3),
+        "stoch_ms_step": round(1000.0 * tau_s / max(ts, 1e-6), 3),
+        "geom_tps": round(score, 2),
+    }
+    if score > best_fixed_score:
+        best_fixed_score, best_fixed = score, k
+    if tg > best_greedy_tps:
+        best_greedy_tps, best_greedy = tg, k
+    if ts > best_stoch_tps:
+        best_stoch_tps, best_stoch = ts, k
+summary = {
+    "best_k_fixed": best_fixed,
+    "best_k_greedy": best_greedy,
+    "best_k_stoch": best_stoch,
+    "results": table,
+}
+(root / "k_sweep_summary.json").write_text(json.dumps(summary, indent=2))
+print(f"[g1-eval-79k] k-sweep summary: {json.dumps(summary)}", file=sys.stderr)
+print(f"{best_fixed} {best_greedy} {best_stoch}")
+PY
+)"
+    echo "--- [G1-79K Eval 3/5] Locked B200 Showdown at Fixed k*=${BEST_K_FIXED} (HE+, MBPP+[:100], GSM8K[:50]) ---"
+    python3 src/benchmark_vllm.py \
+      --drive-root "${EXP_ROOT}" \
+      --arm run_c_lilicorr \
+      --draft-model "${G1_79K_EXPORT}" \
+      --k "${BEST_K_FIXED}" \
+      --concurrency 1 \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --gpu-memory-utilization 0.90 \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --suites "humaneval_plus,mbpp_plus,ood_control" \
+      --regime both \
+      --suite-caps "mbpp_plus=100,ood_control=50" \
+      --stochastic-reps 1 \
+      --output-dir "${G1_79K_BENCH}/run_c_g1_79k_fixed_k${BEST_K_FIXED}" \
+      --manage-server
+
+    echo "--- [G1-79K Eval 4/5] Regime-Optimal k Showdowns (greedy k=${BEST_K_GREEDY}, stoch k=${BEST_K_STOCH}) ---"
+    if [[ "${BEST_K_GREEDY}" != "${BEST_K_FIXED}" ]]; then
+      echo ">>> Regime-Optimal Greedy Showdown at k=${BEST_K_GREEDY} <<<"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${G1_79K_EXPORT}" \
+        --k "${BEST_K_GREEDY}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus,ood_control" \
+        --regime greedy \
+        --suite-caps "mbpp_plus=100,ood_control=50" \
+        --stochastic-reps 1 \
+        --output-dir "${G1_79K_BENCH}/run_c_g1_79k_greedy_k${BEST_K_GREEDY}" \
+        --manage-server
+    fi
+    if [[ "${BEST_K_STOCH}" != "${BEST_K_FIXED}" ]]; then
+      echo ">>> Regime-Optimal Stochastic Showdown at k=${BEST_K_STOCH} <<<"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${G1_79K_EXPORT}" \
+        --k "${BEST_K_STOCH}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus" \
+        --regime stochastic \
+        --suite-caps "mbpp_plus=100" \
+        --stochastic-reps 1 \
+        --output-dir "${G1_79K_BENCH}/run_c_g1_79k_stoch_k${BEST_K_STOCH}" \
+        --manage-server
+    fi
+
+    echo "--- [G1-79K Eval 5/5] Compare G1-79K (fixed k*=${BEST_K_FIXED}) vs Archived B200 Run A & Run B ---"
+    python3 src/compare_runs.py \
+      --drive-root "${EXP_ROOT}" \
+      --run-a "${EXP_ROOT}/benchmarks/opt1a_b200/run_a_ar" \
+      --run-b "${EXP_ROOT}/benchmarks/opt1a_b200/run_b_dspark" \
+      --run-c "${G1_79K_BENCH}/run_c_g1_79k_fixed_k${BEST_K_FIXED}" \
+      --output-md "${G1_79K_BENCH}/comparison_report_fixed_k${BEST_K_FIXED}.md"
+    echo "=== Option G1-79K Full Evaluation COMPLETE -> ${G1_79K_BENCH} (fixed=${BEST_K_FIXED}, greedy=${BEST_K_GREEDY}, stoch=${BEST_K_STOCH}) ==="
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \
