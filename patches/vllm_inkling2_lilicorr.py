@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1279,19 +1280,23 @@ if _VLLM_AVAILABLE:
                 "num_kv_heads": self.num_kv_heads,
                 "prefix": f"{prefix}.attn",
             }
-            try:
-                from vllm.v1.attention.backends.triton_attn import (
-                    TritonAttentionBackend,
-                )
+            force_triton = os.environ.get("LILICORR_FORCE_TRITON_ATTN", "0") == "1"
+            if force_triton or current_platform.is_device_capability_family(120):
+                try:
+                    from vllm.v1.attention.backends.triton_attn import (
+                        TritonAttentionBackend,
+                    )
 
-                # On SM120 (Blackwell RTX PRO 6000) + CUDA 13.0 driver 580,
-                # vLLM's FA2 non-causal varlen_fwd kernel hits PTX version
-                # mismatch; TritonAttentionBackend compiles natively for SM120,
-                # supports non-causal DFlash attention, and has ALWAYS CUDA
-                # graph support (FULL_AND_PIECEWISE).
-                attn_kwargs["attn_backend"] = TritonAttentionBackend
-            except Exception:
-                pass
+                    # On SM120 (Blackwell RTX PRO 6000) + CUDA 13.0 driver 580,
+                    # vLLM's FA2 non-causal varlen_fwd kernel hits PTX version
+                    # mismatch; TritonAttentionBackend compiles natively for SM120,
+                    # supports non-causal DFlash attention, and has ALWAYS CUDA
+                    # graph support (FULL_AND_PIECEWISE). On SM100 (B200), let
+                    # vLLM select native FLASH_ATTN (FlashAttention-4) unless
+                    # LILICORR_FORCE_TRITON_ATTN=1 is set.
+                    attn_kwargs["attn_backend"] = TritonAttentionBackend
+                except Exception:
+                    pass
             self.attn = Attention(
                 self.num_heads,
                 self.head_dim,

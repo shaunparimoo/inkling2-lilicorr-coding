@@ -18,6 +18,7 @@ def test_step_cols_broadcast_in_vllm_patch() -> None:
     text = patch_path.read_text(encoding="utf-8")
     assert ".expand(self.num_speculative_steps, self.max_num_reqs)" in text
     assert "self._step_cols[s, :num_reqs]" in text
+    assert "if force_triton or current_platform.is_device_capability_family(120):" in text
 
 
 def test_parse_suite_caps_and_stochastic_reps() -> None:
