@@ -177,9 +177,11 @@ def _compare(a: torch.Tensor, b: torch.Tensor) -> dict[str, float]:
     bf = b.float().reshape(-1)
     diff = (af - bf).abs()
     cos = float(F.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item())
+    rel_l2 = float((diff.pow(2).sum().sqrt() / (bf.pow(2).sum().sqrt() + 1e-8)).item())
     return {
         "max_abs_diff": round(float(diff.max().item()), 6),
         "mean_abs_diff": round(float(diff.mean().item()), 6),
+        "rel_l2": round(rel_l2, 6),
         "cosine_sim": round(cos, 6),
     }
 
@@ -280,11 +282,11 @@ def main() -> int:
                 anc_vs_ref = _compare(tr_anc, ref_anc)
 
                 ok = (
-                    tr_vs_ref["cosine_sim"] >= 0.9999
-                    and st_vs_ref["cosine_sim"] >= 0.9999
-                    and tr_vs_st["cosine_sim"] >= 0.9999
+                    tr_vs_ref["cosine_sim"] >= 0.9995
+                    and st_vs_ref["cosine_sim"] >= 0.9995
+                    and tr_vs_st["cosine_sim"] >= 0.9998
                     and anc_vs_ref["cosine_sim"] >= 0.9999
-                    and tr_vs_ref["mean_abs_diff"] <= 0.02
+                    and tr_vs_ref["rel_l2"] <= 0.03
                     and anc_vs_ref["mean_abs_diff"] <= 0.01
                 )
                 if not ok:

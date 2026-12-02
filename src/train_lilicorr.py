@@ -778,11 +778,13 @@ class _StandaloneRMSNorm(nn.Module):
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    # x: [B, H, S, D], cos/sin: [B, 1, S, D]
-    half = x.shape[-1] // 2
-    x1, x2 = x[..., :half], x[..., half:]
+    # x: [B, H, S, D], cos/sin: [B, 1, S, D] — FP32 RoPE math matching vLLM `_qk_norm_rope_kernel`
+    orig_dtype = x.dtype
+    xf = x.float()
+    half = xf.shape[-1] // 2
+    x1, x2 = xf[..., :half], xf[..., half:]
     rot = torch.cat((-x2, x1), dim=-1)
-    return (x * cos) + (rot * sin)
+    return ((xf * cos.float()) + (rot * sin.float())).to(dtype=orig_dtype)
 
 
 class _StandaloneDFlashAttention(nn.Module):
@@ -1115,10 +1117,13 @@ class StandaloneLiLiCorrModule(nn.Module):
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         projected_ctx = self.project_target_hidden(target_hidden)
-        freqs = torch.einsum("bs,d->bsd", position_ids.float(), self.rotary_emb_inv_freq.to(position_ids.device))
-        emb = torch.cat([freqs, freqs], dim=-1).unsqueeze(1)  # [B, 1, S, D]
-        cos = emb.cos().to(dtype=noise_embedding.dtype)
-        sin = emb.sin().to(dtype=noise_embedding.dtype)
+        with torch.amp.autocast(device_type=position_ids.device.type, enabled=False):
+            freqs = position_ids.float().unsqueeze(-1) * self.rotary_emb_inv_freq.to(
+                device=position_ids.device, dtype=torch.float32
+            )
+            emb = torch.cat([freqs, freqs], dim=-1).unsqueeze(1)  # [B, 1, S, D] FP32
+            cos = emb.cos()
+            sin = emb.sin()
 
         hidden_states = noise_embedding
         for layer in self.layers:
@@ -1331,10 +1336,13 @@ class DSpark3LLiLiCorrModule(nn.Module):
         attention_mask: torch.Tensor | None = None,
         local_attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        freqs = torch.einsum("bs,d->bsd", position_ids.float(), self.rotary_emb_inv_freq.to(position_ids.device))
-        emb = torch.cat([freqs, freqs], dim=-1).unsqueeze(1)  # [B, 1, S, D]
-        cos = emb.cos().to(dtype=noise_embedding.dtype)
-        sin = emb.sin().to(dtype=noise_embedding.dtype)
+        with torch.amp.autocast(device_type=position_ids.device.type, enabled=False):
+            freqs = position_ids.float().unsqueeze(-1) * self.rotary_emb_inv_freq.to(
+                device=position_ids.device, dtype=torch.float32
+            )
+            emb = torch.cat([freqs, freqs], dim=-1).unsqueeze(1)  # [B, 1, S, D] FP32
+            cos = emb.cos()
+            sin = emb.sin()
 
         hidden_states = noise_embedding
         for i, layer in enumerate(self.layers):

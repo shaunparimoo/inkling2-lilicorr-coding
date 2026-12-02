@@ -731,11 +731,13 @@ class Inkling2LiLiCorrSpec:
 def _apply_rotary_pos_emb(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    """Apply standard half-rotated RoPE to ``[B, H, S, D]``."""
-    half = x.shape[-1] // 2
-    x1, x2 = x[..., :half], x[..., half:]
+    """Apply standard half-rotated RoPE to ``[B, H, S, D]`` in FP32 math."""
+    orig_dtype = x.dtype
+    xf = x.float()
+    half = xf.shape[-1] // 2
+    x1, x2 = xf[..., :half], xf[..., half:]
     rotated = torch.cat([-x2, x1], dim=-1)
-    return (x * cos) + (rotated * sin)
+    return ((xf * cos.float()) + (rotated * sin.float())).to(dtype=orig_dtype)
 
 
 def _build_rope_cos_sin(
@@ -744,13 +746,14 @@ def _build_rope_cos_sin(
     theta: float,
     dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    inv_freq = 1.0 / (
-        theta ** (torch.arange(0, head_dim, 2, device=positions.device).float() / head_dim)
-    )
-    freqs = torch.einsum("bs,d->bsd", positions.float(), inv_freq)
-    emb = torch.cat([freqs, freqs], dim=-1)
-    cos = emb.cos().unsqueeze(1).to(dtype=dtype)
-    sin = emb.sin().unsqueeze(1).to(dtype=dtype)
+    with torch.amp.autocast(device_type=positions.device.type, enabled=False):
+        inv_freq = 1.0 / (
+            theta ** (torch.arange(0, head_dim, 2, device=positions.device, dtype=torch.float32) / head_dim)
+        )
+        freqs = positions.float().unsqueeze(-1) * inv_freq
+        emb = torch.cat([freqs, freqs], dim=-1)
+        cos = emb.cos().unsqueeze(1)
+        sin = emb.sin().unsqueeze(1)
     return cos, sin
 
 
