@@ -57,6 +57,16 @@ _NUM_CANDIDATE_FEATURES = 5
 # ---------------------------------------------------------------------------
 
 
+def _use_fast_serving() -> bool:
+    """Return True unless explicitly disabled via ``LILICORR_FAST_SERVING=0``."""
+    return os.environ.get("LILICORR_FAST_SERVING", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def apply_softcap_and_vocab_mask(
     logits: torch.Tensor,
     soft_cap: float = INKLING2_LOGIT_SOFT_CAP,
@@ -77,6 +87,463 @@ def apply_softcap_and_vocab_mask(
         pad_mask = torch.arange(vocab_dim, device=x.device) >= unpadded_vocab_size
         x = x.masked_fill(pad_mask, float("-inf"))
     return x
+
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - CPU / non-Triton environments
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _fused_softcap_chunk_topk_lse_kernel(
+        raw_ptr,
+        raw_row_stride,
+        out_vals_ptr,
+        out_ids_ptr,
+        out_max_ptr,
+        out_sumexp_ptr,
+        valid_vocab,
+        soft_cap,
+        num_chunks,
+        CHUNK_SIZE: tl.constexpr,
+        TOPK: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+    ):
+        """Fused single-pass BF16/FP32 -> FP32 softcap + chunk top-K + chunk LSE.
+
+        Reads each valid vocab logit exactly once with zero full-vocab FP32
+        intermediate allocation and never reads padded indices >= valid_vocab.
+        """
+        row = tl.program_id(0)
+        chunk = tl.program_id(1)
+        chunk_start = chunk * CHUNK_SIZE
+        local_offs = tl.arange(0, CHUNK_SIZE)
+        vocab_offs = chunk_start + local_offs
+        in_bounds = vocab_offs < valid_vocab
+
+        raw = tl.load(
+            raw_ptr + row * raw_row_stride + vocab_offs,
+            mask=in_bounds,
+            other=0.0,
+        ).to(tl.float32)
+
+        if HAS_SOFTCAP:
+            y = raw / soft_cap
+            # Overflow-free exact tanh(y) across all finite FP32 values:
+            #   y >= 0: (1 - exp(-2y)) / (1 + exp(-2y))
+            #   y <  0: (exp(2y) - 1)  / (exp(2y) + 1)
+            abs_y = tl.abs(y)
+            e = tl.exp(-2.0 * abs_y)
+            t = (1.0 - e) / (1.0 + e)
+            capped = tl.where(y >= 0.0, t, -t) * soft_cap
+        else:
+            capped = raw
+
+        vals = tl.where(in_bounds, capped, float("-inf"))
+        chunk_max = tl.max(vals, axis=0)
+        # Guard against an all-masked chunk (impossible for valid_vocab > 0, safe anyway)
+        safe_max = tl.where(chunk_max == float("-inf"), 0.0, chunk_max)
+        chunk_sumexp = tl.sum(
+            tl.where(in_bounds, tl.exp(vals - safe_max), 0.0),
+            axis=0,
+        )
+        stat_off = row * num_chunks + chunk
+        tl.store(out_max_ptr + stat_off, chunk_max)
+        tl.store(out_sumexp_ptr + stat_off, chunk_sumexp)
+
+        work = vals
+        base_out = (row * num_chunks + chunk) * TOPK
+        for r in tl.static_range(TOPK):
+            best_val = tl.max(work, axis=0)
+            best_local = tl.argmax(work, axis=0)
+            tl.store(out_vals_ptr + base_out + r, best_val)
+            tl.store(out_ids_ptr + base_out + r, chunk_start + best_local)
+            work = tl.where(local_offs == best_local, float("-inf"), work)
+
+    @triton.jit
+    def _compact_lilicorr_chain_sample_and_write_kernel(
+        log_start_ptr,
+        log_pair_ptr,
+        cand_ids_ptr,
+        idx_map_ptr,
+        sample_pos_ptr,
+        temperature_ptr,
+        seeds_ptr,
+        row_mapping_ptr,
+        draft_tokens_ptr,
+        draft_logits_ptr,
+        draft_logits_stride_row,
+        draft_logits_stride_step,
+        prev_cand_ids_ptr,
+        vocab_size,
+        unpadded_vocab_size,
+        HAS_ROW_MAPPING: tl.constexpr,
+        WRITE_LOGITS_CACHE: tl.constexpr,
+        N_SPEC: tl.constexpr,
+        TOPK: tl.constexpr,
+    ):
+        """Fused compact K=8 sequential LiLiCorr chain sampler + sparse cache update.
+
+        Runs all ``N_SPEC`` sequential steps inside registers over ``[TOPK]``
+        candidates (exact greedy when ``T <= 0``, exact Philox Gumbel-max when
+        ``T > 0``) and updates ``draft_logits_values[cache_row, s, :]`` by
+        clearing only the previous step's ``TOPK`` indices to ``-inf`` and
+        scattering the new ``TOPK`` conditional log-potentials (zero 201K-vocab
+        loops or temporary buffers).
+        """
+        b = tl.program_id(0)
+        offs_k = tl.arange(0, TOPK)
+
+        # Load request index for slot 0 to fetch per-request temperature & seed.
+        req_idx0 = tl.load(idx_map_ptr + b * N_SPEC).to(tl.int64)
+        valid_req0 = req_idx0 >= 0
+        safe_req0 = tl.where(valid_req0, req_idx0, 0)
+        temp = tl.where(
+            valid_req0,
+            tl.load(temperature_ptr + safe_req0).to(tl.float32),
+            0.0,
+        )
+        seed = tl.where(
+            valid_req0,
+            tl.load(seeds_ptr + safe_req0).to(tl.int64),
+            0,
+        )
+
+        node = tl.load(log_start_ptr + b * TOPK + offs_k).to(tl.float32)
+
+        for s in tl.static_range(N_SPEC):
+            slot_idx = b * N_SPEC + s
+            req_idx = tl.load(idx_map_ptr + slot_idx).to(tl.int64)
+            pos_s = tl.load(sample_pos_ptr + slot_idx).to(tl.int64) - 1
+            cids = tl.load(cand_ids_ptr + slot_idx * TOPK + offs_k).to(tl.int64)
+
+            if temp > 0.0:
+                # Deterministic per-(seed, pos, slot) Philox uniform in (0, 1) -> Gumbel(0, 1)
+                mixed = (
+                    seed
+                    ^ (pos_s * 0x9E3779B9)
+                    ^ (s * 0x517CC1B7)
+                    ^ ((pos_s >> 32) * 0x85EBCA6B)
+                )
+                u = tl.rand(mixed.to(tl.uint32), offs_k.to(tl.int32)).to(tl.float32)
+                u = tl.minimum(tl.maximum(u, 1.0e-7), 1.0 - 1.0e-7)
+                gumbel = -tl.log(-tl.log(u))
+                score = node / temp + gumbel
+            else:
+                score = node
+
+            picked_k = tl.argmax(score, axis=0)
+            sampled_tok = tl.load(cand_ids_ptr + slot_idx * TOPK + picked_k).to(tl.int64)
+            tl.store(draft_tokens_ptr + slot_idx, sampled_tok)
+
+            if WRITE_LOGITS_CACHE:
+                if req_idx >= 0:
+                    if HAS_ROW_MAPPING:
+                        cache_row = tl.load(row_mapping_ptr + req_idx).to(tl.int64)
+                    else:
+                        cache_row = req_idx
+                    if cache_row >= 0:
+                        row_step_base = (
+                            cache_row * draft_logits_stride_row
+                            + s * draft_logits_stride_step
+                        )
+                        prev_base = (cache_row * N_SPEC + s) * TOPK
+                        old_ids = tl.load(prev_cand_ids_ptr + prev_base + offs_k).to(
+                            tl.int64
+                        )
+                        old_valid = (old_ids >= 0) & (old_ids < vocab_size)
+                        out_dtype = draft_logits_ptr.dtype.element_ty
+                        tl.store(
+                            draft_logits_ptr + row_step_base + old_ids,
+                            tl.full([TOPK], float("-inf"), dtype=tl.float32).to(
+                                out_dtype
+                            ),
+                            mask=old_valid,
+                        )
+                        tl.debug_barrier()
+                        new_valid = (cids >= 0) & (cids < unpadded_vocab_size)
+                        tl.store(
+                            draft_logits_ptr + row_step_base + cids,
+                            node.to(out_dtype),
+                            mask=new_valid,
+                        )
+                        tl.store(prev_cand_ids_ptr + prev_base + offs_k, cids)
+
+            if s + 1 < N_SPEC:
+                pair_base = ((b * (N_SPEC - 1) + s) * TOPK + picked_k) * TOPK
+                node = tl.load(log_pair_ptr + pair_base + offs_k).to(tl.float32)
+
+
+def extract_softcapped_topk_logprobs(
+    draft_logits: torch.Tensor,
+    *,
+    soft_cap: float = INKLING2_LOGIT_SOFT_CAP,
+    unpadded_vocab_size: int = INKLING2_UNPADDED_VOCAB_SIZE,
+    topk: int = 8,
+    use_fast: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract top-K ``(candidate_log_probs, candidate_ids)`` under exact FP32 softcap.
+
+    Enforces Inkling-2-Mini's soft-cap-before-mask contract while avoiding
+    redundant full-vocab FP32 intermediates. Uses a single-pass split-V Triton
+    kernel on CUDA when available (zero ``[B, slots, V]`` FP32 allocation).
+    """
+    if use_fast is None:
+        use_fast = _use_fast_serving()
+
+    bsz, n_slots, vocab_dim = draft_logits.shape
+    valid_vocab = min(vocab_dim, unpadded_vocab_size)
+    k_cand = int(topk)
+    has_softcap = soft_cap is not None and soft_cap > 0.0
+
+    if (
+        use_fast
+        and _HAS_TRITON
+        and draft_logits.is_cuda
+        and k_cand <= 16
+        and valid_vocab >= k_cand
+    ):
+        flat = draft_logits.reshape(bsz * n_slots, vocab_dim)
+        if flat.stride(-1) != 1:
+            flat = flat.contiguous()
+        num_rows = flat.shape[0]
+        chunk_size = 1024
+        num_chunks = (valid_vocab + chunk_size - 1) // chunk_size
+
+        chunk_vals = torch.empty(
+            (num_rows, num_chunks, k_cand), dtype=torch.float32, device=flat.device
+        )
+        chunk_ids = torch.empty(
+            (num_rows, num_chunks, k_cand), dtype=torch.int64, device=flat.device
+        )
+        chunk_max = torch.empty(
+            (num_rows, num_chunks), dtype=torch.float32, device=flat.device
+        )
+        chunk_sumexp = torch.empty(
+            (num_rows, num_chunks), dtype=torch.float32, device=flat.device
+        )
+        _fused_softcap_chunk_topk_lse_kernel[(num_rows, num_chunks)](
+            flat,
+            flat.stride(0),
+            chunk_vals,
+            chunk_ids,
+            chunk_max,
+            chunk_sumexp,
+            valid_vocab,
+            float(soft_cap) if has_softcap else 1.0,
+            num_chunks,
+            CHUNK_SIZE=chunk_size,
+            TOPK=k_cand,
+            HAS_SOFTCAP=has_softcap,
+            num_warps=4,
+        )
+        cand_vals_flat = chunk_vals.view(bsz, n_slots, num_chunks * k_cand)
+        cand_ids_flat = chunk_ids.view(bsz, n_slots, num_chunks * k_cand)
+        candidate_logits, meta_idx = torch.topk(cand_vals_flat, k=k_cand, dim=-1)
+        candidate_ids = torch.gather(cand_ids_flat, -1, meta_idx)
+
+        cmax = chunk_max.view(bsz, n_slots, num_chunks)
+        csum = chunk_sumexp.view(bsz, n_slots, num_chunks)
+        global_max = cmax.max(dim=-1, keepdim=True).values
+        log_denom = global_max + torch.log(
+            (csum * torch.exp(cmax - global_max)).sum(dim=-1, keepdim=True)
+        )
+        candidate_log_probs = candidate_logits - log_denom
+        return candidate_log_probs, candidate_ids
+
+    # Single-allocation in-place FP32 path (CPU / fallback): slices valid_vocab
+    # first so padded columns are never touched.
+    valid_logits = draft_logits[..., :valid_vocab].to(dtype=torch.float32, copy=True)
+    if has_softcap:
+        valid_logits.div_(float(soft_cap)).tanh_().mul_(float(soft_cap))
+    candidate_logits, candidate_ids = torch.topk(valid_logits, k=k_cand, dim=-1)
+    log_denom = torch.logsumexp(valid_logits, dim=-1, keepdim=True)
+    candidate_log_probs = candidate_logits - log_denom
+    return candidate_log_probs, candidate_ids
+
+
+def compact_sample_and_write_draft_logits_torch(
+    *,
+    log_start: torch.Tensor,
+    log_pair: torch.Tensor,
+    cand_ids: torch.Tensor,
+    idx_map: torch.Tensor,
+    temperature: torch.Tensor,
+    draft_tokens_out: torch.Tensor,
+    draft_logits_values: torch.Tensor | None = None,
+    draft_logits_row_mapping: torch.Tensor | None = None,
+    prev_cand_ids: torch.Tensor | None = None,
+    unpadded_vocab_size: int = INKLING2_UNPADDED_VOCAB_SIZE,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Pure-PyTorch compact ``K``-candidate chain sampler + sparse cache update.
+
+    Samples sequentially inside ``[num_reqs, K]`` (greedy when ``T <= 0``,
+    exact Gumbel-max when ``T > 0``) and updates ``draft_logits_values`` in-place
+    by clearing only ``prev_cand_ids`` to ``-inf`` and scattering the new ``K``
+    conditional log-potentials. Returns ``node_potentials [num_reqs, n_spec, K]``.
+    """
+    bsz, n_spec, k_cand = cand_ids.shape
+    req_idx0 = idx_map[:, 0]
+    safe_req0 = req_idx0.clamp_min(0)
+    req_temp = torch.where(
+        req_idx0 >= 0,
+        temperature[safe_req0].float(),
+        torch.zeros_like(safe_req0, dtype=torch.float32),
+    )
+    is_stoch = req_temp > 0.0
+    safe_temp = torch.where(is_stoch, req_temp, torch.ones_like(req_temp)).unsqueeze(-1)
+
+    node = log_start.float()
+    pot_list: list[torch.Tensor] = []
+    for s in range(n_spec):
+        pot_list.append(node)
+        u = torch.empty_like(node).uniform_(1.0e-7, 1.0 - 1.0e-7, generator=generator)
+        gumbel = -torch.log(-torch.log(u))
+        stoch_score = node / safe_temp + gumbel
+        score = torch.where(is_stoch.unsqueeze(-1), stoch_score, node)
+        picked_k = score.argmax(dim=-1)
+        sampled_tok = torch.gather(cand_ids[:, s, :], 1, picked_k.unsqueeze(-1)).squeeze(-1)
+        draft_tokens_out[:bsz, s] = sampled_tok
+        if s + 1 < n_spec:
+            node = torch.gather(
+                log_pair[:, s, :, :],
+                1,
+                picked_k.view(-1, 1, 1).expand(-1, 1, k_cand),
+            ).squeeze(1)
+
+    node_potentials = torch.stack(pot_list, dim=1)  # [bsz, n_spec, K]
+
+    if draft_logits_values is not None:
+        vocab_size = draft_logits_values.shape[-1]
+        logits_dtype = draft_logits_values.dtype
+        neg_inf = torch.tensor(float("-inf"), dtype=logits_dtype, device=draft_logits_values.device)
+        for b in range(bsz):
+            for s in range(n_spec):
+                r_idx = int(idx_map[b, s].item())
+                if r_idx < 0:
+                    continue
+                c_row = (
+                    int(draft_logits_row_mapping[r_idx].item())
+                    if draft_logits_row_mapping is not None
+                    else r_idx
+                )
+                if c_row < 0:
+                    continue
+                if prev_cand_ids is not None:
+                    old_ids = prev_cand_ids[c_row, s]
+                    old_valid = (old_ids >= 0) & (old_ids < vocab_size)
+                    if bool(old_valid.any()):
+                        draft_logits_values[c_row, s, old_ids[old_valid]] = neg_inf
+                else:
+                    draft_logits_values[c_row, s].fill_(float("-inf"))
+                new_ids = cand_ids[b, s]
+                new_valid = (new_ids >= 0) & (new_ids < unpadded_vocab_size)
+                if bool(new_valid.any()):
+                    draft_logits_values[c_row, s, new_ids[new_valid]] = node_potentials[
+                        b, s, new_valid
+                    ].to(dtype=logits_dtype)
+                if prev_cand_ids is not None:
+                    prev_cand_ids[c_row, s] = new_ids
+    return node_potentials
+
+
+def compact_sample_and_write_draft_logits(
+    *,
+    log_start: torch.Tensor,
+    log_pair: torch.Tensor,
+    cand_ids: torch.Tensor,
+    idx_map: torch.Tensor,
+    sample_pos: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    draft_tokens_out: torch.Tensor,
+    draft_logits_values: torch.Tensor | None = None,
+    draft_logits_row_mapping: torch.Tensor | None = None,
+    prev_cand_ids: torch.Tensor | None = None,
+    unpadded_vocab_size: int = INKLING2_UNPADDED_VOCAB_SIZE,
+) -> None:
+    """CUDA-graph-safe compact K-candidate chain sampler + sparse draft_logits updater.
+
+    On CUDA with Triton and power-of-2 ``K`` (``K == 8``), runs the entire
+    ``n_spec``-step sequential sampling + sparse undo/write update of
+    ``draft_logits_values`` in a SINGLE Triton kernel launch (zero 201K-vocab
+    allocations or loops). Falls back to pure-PyTorch compact sampling on CPU.
+    """
+    bsz, n_spec, k_cand = cand_ids.shape
+    is_pow2_k = k_cand > 0 and (k_cand & (k_cand - 1)) == 0
+    if (
+        _HAS_TRITON
+        and log_start.is_cuda
+        and is_pow2_k
+        and k_cand <= 16
+        and (draft_logits_values is None or prev_cand_ids is not None)
+    ):
+        ls = log_start.contiguous()
+        lp = log_pair.contiguous()
+        cids = cand_ids.contiguous()
+        imap = idx_map.contiguous()
+        spos = sample_pos.contiguous()
+        temp = temperature.contiguous()
+        sds = seeds.contiguous()
+        dt_view = draft_tokens_out[:bsz]
+        if not dt_view.is_contiguous():
+            raise ValueError("draft_tokens_out[:bsz] must be contiguous")
+        write_cache = draft_logits_values is not None
+        has_rmap = draft_logits_row_mapping is not None
+        rmap_arg = (
+            draft_logits_row_mapping.contiguous() if has_rmap else imap
+        )
+        dl_arg = draft_logits_values if write_cache else ls
+        dl_s0 = draft_logits_values.stride(0) if write_cache else 0
+        dl_s1 = draft_logits_values.stride(1) if write_cache else 0
+        vocab_size = draft_logits_values.shape[-1] if write_cache else unpadded_vocab_size
+        pcids_arg = prev_cand_ids.contiguous() if (write_cache and prev_cand_ids is not None) else cids
+
+        _compact_lilicorr_chain_sample_and_write_kernel[(bsz,)](
+            ls,
+            lp,
+            cids,
+            imap,
+            spos,
+            temp,
+            sds,
+            rmap_arg,
+            dt_view,
+            dl_arg,
+            dl_s0,
+            dl_s1,
+            pcids_arg,
+            vocab_size,
+            unpadded_vocab_size,
+            HAS_ROW_MAPPING=has_rmap,
+            WRITE_LOGITS_CACHE=write_cache,
+            N_SPEC=n_spec,
+            TOPK=k_cand,
+            num_warps=1,
+        )
+        return
+
+    compact_sample_and_write_draft_logits_torch(
+        log_start=log_start,
+        log_pair=log_pair,
+        cand_ids=cand_ids,
+        idx_map=idx_map,
+        temperature=temperature,
+        draft_tokens_out=draft_tokens_out,
+        draft_logits_values=draft_logits_values,
+        draft_logits_row_mapping=draft_logits_row_mapping,
+        prev_cand_ids=prev_cand_ids,
+        unpadded_vocab_size=unpadded_vocab_size,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -135,13 +602,44 @@ class LiLiCorrLayer(nn.Module):
         self, hidden_states: torch.Tensor, attention_bias: torch.Tensor
     ) -> torch.Tensor:
         attn_input = self.attn_norm(hidden_states)
-        attn_output, _ = self.attn(
-            attn_input,
-            attn_input,
-            attn_input,
-            attn_mask=attention_bias,
-            need_weights=False,
-        )
+        if (
+            not self.training
+            and _use_fast_serving()
+            and self.attn._qkv_same_embed_dim
+            and self.attn.bias_k is None
+            and self.attn.bias_v is None
+            and not self.attn.add_zero_attn
+        ):
+            bsz, seq_len, hidden_size = attn_input.shape
+            num_heads = self.attn.num_heads
+            head_dim = hidden_size // num_heads
+            qkv = F.linear(
+                attn_input, self.attn.in_proj_weight, self.attn.in_proj_bias
+            )
+            q, k, v = qkv.view(bsz, seq_len, 3, num_heads, head_dim).unbind(dim=2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            bias_4d = (
+                attention_bias.view(bsz, num_heads, seq_len, seq_len)
+                if attention_bias.ndim == 3
+                else attention_bias
+            )
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=bias_4d, dropout_p=0.0, is_causal=False
+            )
+            out = out.transpose(1, 2).contiguous().view(bsz, seq_len, hidden_size)
+            attn_output = F.linear(
+                out, self.attn.out_proj.weight, self.attn.out_proj.bias
+            )
+        else:
+            attn_output, _ = self.attn(
+                attn_input,
+                attn_input,
+                attn_input,
+                attn_mask=attention_bias,
+                need_weights=False,
+            )
         hidden_states = hidden_states + attn_output
         return hidden_states + self.mlp(self.mlp_norm(hidden_states))
 
@@ -245,10 +743,45 @@ class LiLiCorrHead(nn.Module):
         self.anchor_out_head = nn.Linear(hidden_size, factor_dim)
         self.reset_factor_heads()
 
+        # Precomputed constant rank/top1 feature buffers (non-persistent so state_dict is unchanged).
+        if self.candidate_topk == 1:
+            rf = torch.zeros(1, 1, 1, 1, dtype=torch.float32)
+        else:
+            rf = (
+                torch.arange(self.candidate_topk, dtype=torch.float32).view(
+                    1, 1, 1, self.candidate_topk
+                )
+                / float(self.candidate_topk - 1)
+            )
+        t1 = torch.zeros(1, 1, 1, self.candidate_topk, dtype=torch.float32)
+        t1[..., 0] = 1.0
+        self.register_buffer("_rank_frac_buf", rf, persistent=False)
+        self.register_buffer("_is_top1_buf", t1, persistent=False)
+        self._attn_bias_cache: dict[tuple[int, int, str, torch.dtype], torch.Tensor] = {}
+
     def reset_factor_heads(self) -> None:
         for head in (self.out_head, self.in_head, self.anchor_out_head):
             nn.init.normal_(head.weight, std=0.02)
             nn.init.zeros_(head.bias)
+
+    @torch.no_grad()
+    def prepare_inference_cache(
+        self,
+        *,
+        n_slots: int,
+        topk: int | None = None,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        """Precompute static attention-bias tensor for CUDA-graph inference."""
+        k_val = int(topk or self.candidate_topk)
+        dev = device or self.relative_slot_bias.device
+        dt = dtype or self.relative_slot_bias.dtype
+        self._attn_bias_cache.clear()
+        bias_4d = self._compute_attention_bias_4d(
+            device=dev, dtype=dt, n_slots=int(n_slots), topk=k_val
+        )
+        self._attn_bias_cache[(int(n_slots), k_val, str(dev), dt)] = bias_4d
 
     def compose_log_factors(
         self, *, start_scores: torch.Tensor, pair_scores: torch.Tensor
@@ -259,9 +792,8 @@ class LiLiCorrHead(nn.Module):
             self.logit_scale * pair_scores.float(),
         )
 
-    def _attention_bias(
+    def _compute_attention_bias_4d(
         self,
-        batch_blocks: int,
         *,
         device: torch.device,
         dtype: torch.dtype,
@@ -279,11 +811,34 @@ class LiLiCorrHead(nn.Module):
         bias = bias + same_slot.unsqueeze(0).to(dtype=bias.dtype) * self.same_slot_bias.view(
             -1, 1, 1
         )
-        bias = bias.to(device=device, dtype=dtype)
+        return bias.to(device=device, dtype=dtype).unsqueeze(0).contiguous()
+
+    def _attention_bias(
+        self,
+        batch_blocks: int,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        n_slots: int,
+        topk: int,
+    ) -> torch.Tensor:
+        if not self.training and _use_fast_serving():
+            key = (n_slots, topk, str(device), dtype)
+            cached = self._attn_bias_cache.get(key)
+            if cached is not None:
+                return cached
+            bias_4d = self._compute_attention_bias_4d(
+                device=device, dtype=dtype, n_slots=n_slots, topk=topk
+            )
+            if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+                self._attn_bias_cache[key] = bias_4d
+            return bias_4d
+        bias_4d = self._compute_attention_bias_4d(
+            device=device, dtype=dtype, n_slots=n_slots, topk=topk
+        )
         return (
-            bias.unsqueeze(0)
-            .expand(batch_blocks, -1, -1, -1)
-            .reshape(batch_blocks * self.num_heads, bias.shape[-2], bias.shape[-1])
+            bias_4d.expand(batch_blocks, -1, -1, -1)
+            .reshape(batch_blocks * self.num_heads, bias_4d.shape[-2], bias_4d.shape[-1])
         )
 
     def _project_anchor(
@@ -349,17 +904,26 @@ class LiLiCorrHead(nn.Module):
         log_probs = candidate_log_probs.float()
         probs = log_probs.exp()
         logprob_gap = log_probs - log_probs.max(dim=-1, keepdim=True).values
-        if topk == 1:
-            rank_frac = torch.zeros_like(log_probs)
-        else:
-            rank_frac = (
-                torch.arange(topk, device=log_probs.device, dtype=log_probs.dtype).view(
-                    1, 1, 1, topk
-                )
-                / float(topk - 1)
+        if topk == self.candidate_topk:
+            rank_frac = self._rank_frac_buf.to(
+                device=log_probs.device, dtype=log_probs.dtype
             ).expand_as(log_probs)
-        is_top1 = torch.zeros_like(log_probs)
-        is_top1[..., 0] = 1.0
+            is_top1 = self._is_top1_buf.to(
+                device=log_probs.device, dtype=log_probs.dtype
+            ).expand_as(log_probs)
+        else:
+            if topk == 1:
+                rank_frac = torch.zeros_like(log_probs)
+            else:
+                rank_frac = (
+                    torch.arange(topk, device=log_probs.device, dtype=log_probs.dtype).view(
+                        1, 1, 1, topk
+                    )
+                    / float(topk - 1)
+                ).expand_as(log_probs)
+            is_top1 = self._is_top1_buf[..., :topk].to(
+                device=log_probs.device, dtype=log_probs.dtype
+            ).expand_as(log_probs)
         features = torch.stack(
             [log_probs, probs, logprob_gap, rank_frac, is_top1], dim=-1
         )
@@ -421,10 +985,12 @@ class LiLiCorrHead(nn.Module):
             self.anchor_out_head(anchor_state), dim=-1, eps=self.vector_eps
         )
 
-        start_scores = (anchor_out[:, :, None, :] * in_vec[:, :, 0, :, :]).sum(dim=-1)
-        pair_scores = (
-            out_vec[:, :, :-1, :, None, :] * in_vec[:, :, 1:, None, :, :]
-        ).sum(dim=-1)
+        start_scores = torch.matmul(
+            in_vec[:, :, 0, :, :], anchor_out.unsqueeze(-1)
+        ).squeeze(-1)
+        pair_scores = torch.matmul(
+            out_vec[:, :, :-1, :, :], in_vec[:, :, 1:, :, :].transpose(-1, -2)
+        )
         return start_scores, pair_scores
 
 
@@ -485,14 +1051,16 @@ def rerank_draft_tokens(
     anchor_valid: torch.Tensor | None = None,
     temperature: float | torch.Tensor = 0.0,
     generator: torch.Generator | None = None,
+    commit_path: bool = True,
+    return_capped_logits: bool = False,
 ) -> dict[str, torch.Tensor]:
     """End-to-end LiLiCorr candidate extraction, lattice scoring, and path commitment.
 
-    CUDA-graph safe when ``temperature`` is a float (or tensor) with greedy decode,
-    and supports both ``T=0.0`` (exact greedy left-to-right) and ``T>0.0``
-    (stochastic sequential sampling over conditional lattice log-potentials,
-    returning exact conditional draft logits for lossless Leviathan et al.
-    rejection sampling).
+    CUDA-graph safe when ``temperature`` is a float (or tensor) with greedy decode
+    or ``commit_path=False``, and supports both ``T=0.0`` (exact greedy left-to-right)
+    and ``T>0.0`` (stochastic sequential sampling over conditional lattice
+    log-potentials, returning exact conditional draft logits for lossless
+    Leviathan et al. rejection sampling).
 
     Args:
         lilicorr_head: Trained ``LiLiCorrHead`` module.
@@ -506,21 +1074,34 @@ def rerank_draft_tokens(
         anchor_valid: Optional ``[B, 1, 1]`` validity mask.
         temperature: ``0.0`` for greedy, ``> 0.0`` for stochastic sampling.
         generator: Optional ``torch.Generator`` for reproducible offline sampling.
+        commit_path: If ``False``, skip sequential path commitment (used by the
+            fused compact K=8 vLLM serving sampler).
+        return_capped_logits: If ``True``, also materialize and return full-vocab
+            ``capped_logits``.
     """
     bsz, n_slots, _ = draft_logits.shape
     k_cand = int(topk or lilicorr_head.candidate_topk)
 
-    capped_logits = apply_softcap_and_vocab_mask(
-        draft_logits,
-        soft_cap=soft_cap,
-        unpadded_vocab_size=unpadded_vocab_size,
-    )
-    valid_vocab = min(capped_logits.shape[-1], unpadded_vocab_size)
-    valid_logits = capped_logits[..., :valid_vocab]
-
-    candidate_logits, candidate_ids = torch.topk(valid_logits, k=k_cand, dim=-1)
-    log_denom = torch.logsumexp(valid_logits, dim=-1, keepdim=True)
-    candidate_log_probs = candidate_logits - log_denom
+    capped_logits: torch.Tensor | None = None
+    if return_capped_logits or not _use_fast_serving():
+        capped_logits = apply_softcap_and_vocab_mask(
+            draft_logits,
+            soft_cap=soft_cap,
+            unpadded_vocab_size=unpadded_vocab_size,
+        )
+        valid_vocab = min(capped_logits.shape[-1], unpadded_vocab_size)
+        valid_logits = capped_logits[..., :valid_vocab]
+        candidate_logits, candidate_ids = torch.topk(valid_logits, k=k_cand, dim=-1)
+        log_denom = torch.logsumexp(valid_logits, dim=-1, keepdim=True)
+        candidate_log_probs = candidate_logits - log_denom
+    else:
+        candidate_log_probs, candidate_ids = extract_softcapped_topk_logprobs(
+            draft_logits,
+            soft_cap=soft_cap,
+            unpadded_vocab_size=unpadded_vocab_size,
+            topk=k_cand,
+            use_fast=True,
+        )
 
     if anchor_hidden.ndim == 2:
         anchor_4d = anchor_hidden[:, None, None, :]
@@ -542,6 +1123,18 @@ def rerank_draft_tokens(
     )
     log_start_2d = log_start.reshape(bsz, k_cand)
     log_pair_4d = log_pair.reshape(bsz, max(n_slots - 1, 0), k_cand, k_cand)
+
+    out: dict[str, torch.Tensor] = {
+        "candidate_ids": candidate_ids,
+        "candidate_log_probs": candidate_log_probs,
+        "log_start": log_start_2d,
+        "log_pair": log_pair_4d,
+    }
+    if capped_logits is not None:
+        out["capped_logits"] = capped_logits
+
+    if not commit_path:
+        return out
 
     is_greedy = isinstance(temperature, (int, float)) and float(temperature) <= 0.0
     if is_greedy:
@@ -573,16 +1166,10 @@ def rerank_draft_tokens(
         ).squeeze(-1)
         node_potentials = torch.stack(pot_list, dim=1)
 
-    return {
-        "draft_tokens": selected_ids,
-        "selected_indices": selected_indices,
-        "candidate_ids": candidate_ids,
-        "candidate_log_probs": candidate_log_probs,
-        "log_start": log_start_2d,
-        "log_pair": log_pair_4d,
-        "node_potentials": node_potentials,
-        "capped_logits": capped_logits,
-    }
+    out["draft_tokens"] = selected_ids
+    out["selected_indices"] = selected_indices
+    out["node_potentials"] = node_potentials
+    return out
 
 
 def scatter_lattice_conditional_logits(
@@ -1901,6 +2488,37 @@ if _VLLM_AVAILABLE:
                 dtype=self.dtype,
                 device=device,
             )
+            self._prev_draft_cand_ids: torch.Tensor | None = None
+
+        def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+            """Pre-fill cached proposal logits with ``-inf`` so sparse K=8 updates
+            only need to undo/write the 8 active candidate columns per slot."""
+            return torch.float32, float("-inf")
+
+        def load_model(self, target_model: nn.Module) -> None:
+            super().load_model(target_model)
+            if self.draft_logits is not None:
+                vals = (
+                    self.draft_logits.values
+                    if hasattr(self.draft_logits, "values")
+                    else self.draft_logits
+                )
+                vals.fill_(float("-inf"))
+                k_cand = int(self.model.spec.lilicorr_candidate_topk)
+                self._prev_draft_cand_ids = torch.zeros(
+                    (vals.shape[0], self.num_speculative_steps, k_cand),
+                    dtype=torch.int64,
+                    device=vals.device,
+                )
+            if hasattr(self.model, "lilicorr") and hasattr(
+                self.model.lilicorr, "prepare_inference_cache"
+            ):
+                self.model.lilicorr.prepare_inference_cache(
+                    n_slots=self.num_speculative_steps,
+                    topk=self.model.spec.lilicorr_candidate_topk,
+                    device=self.device,
+                    dtype=self.dtype,
+                )
 
         def load_draft_model(
             self,
@@ -1960,8 +2578,10 @@ if _VLLM_AVAILABLE:
             raw_logits = self.model.compute_raw_logits(sample_hidden)
             assert self.model.model.embed_tokens is not None
 
-            # Exact LiLiCorr 2-layer lattice scoring (single FP32 soft-cap-before-mask
-            # inside rerank_draft_tokens). Runs purely on GPU tensors -> FULL CG safe.
+            use_fast = _use_fast_serving()
+
+            # Exact LiLiCorr 2-layer lattice scoring (single-pass FP32 softcap+topk+LSE
+            # when use_fast=True; skip redundant path commitment when draft_logits is active).
             reranked = rerank_draft_tokens(
                 lilicorr_head=self.model.lilicorr,
                 draft_logits=raw_logits,
@@ -1971,17 +2591,14 @@ if _VLLM_AVAILABLE:
                 soft_cap=self.model.spec.final_logit_softcapping,
                 unpadded_vocab_size=self.model.spec.unpadded_vocab_size,
                 temperature=0.0,
+                commit_path=(self.draft_logits is None) or (not use_fast),
+                return_capped_logits=False,
             )
 
             if self.draft_logits is None:
                 self.draft_tokens[:num_reqs] = reranked["draft_tokens"]
                 return
 
-            # Probabilistic (T > 0) / greedy (T = 0) target verification path:
-            # sequentially condition each slot on the actually sampled token and
-            # write exact sparse lattice logits via vLLM's CUDA-graph-safe sampler
-            # so rejection sampling is lossless. Compatible with both DraftLogitsCache
-            # (newer vLLM nightly) and raw Tensor draft_logits (older vLLM nightly).
             draft_logits_values = (
                 self.draft_logits.values
                 if hasattr(self.draft_logits, "values")
@@ -1991,11 +2608,32 @@ if _VLLM_AVAILABLE:
             cand_ids = reranked["candidate_ids"]  # [num_reqs, n_spec, K]
             log_start = reranked["log_start"]  # [num_reqs, K]
             log_pair = reranked["log_pair"]  # [num_reqs, n_spec - 1, K, K]
+            idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
+            sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
+
+            if use_fast:
+                # Fused compact K=8 sequential sampling + sparse undo/write into
+                # draft_logits_values (zero 201K-vocab loops, 100% lossless T=0/T=1).
+                compact_sample_and_write_draft_logits(
+                    log_start=log_start,
+                    log_pair=log_pair,
+                    cand_ids=cand_ids,
+                    idx_map=idx_map,
+                    sample_pos=sample_pos,
+                    temperature=self.temperature,
+                    seeds=self.seeds,
+                    draft_tokens_out=self.draft_tokens,
+                    draft_logits_values=draft_logits_values,
+                    draft_logits_row_mapping=draft_logits_row_mapping,
+                    prev_cand_ids=self._prev_draft_cand_ids,
+                    unpadded_vocab_size=self.model.spec.unpadded_vocab_size,
+                )
+                return
+
+            # Legacy fallback path (LILICORR_FAST_SERVING=0): sequential 201K scatter + gumbel_sample.
             k_cand = cand_ids.shape[-1]
             vocab_size = draft_logits_values.shape[-1]
             logits_dtype = draft_logits_values.dtype
-            idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
-            sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
             valid_rows = idx_map >= 0
             safe_idx = idx_map.clamp_min(0)
             has_sample_logits = hasattr(self, "_sample_logits")

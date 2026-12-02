@@ -1184,6 +1184,111 @@ PY
     echo "=== Option G1 Full Evaluation COMPLETE -> ${G1_BENCH} (k*=${BEST_K}) ==="
     ;;
 
+  g1-eval-fast)
+    G1_EXPORT="${EXP_ROOT}/checkpoints_g1_p2/final_lilicorr_dspark3l_b16_export"
+    G1_FAST_BENCH="${EXP_ROOT}/benchmarks/g1_b200_fast"
+    mkdir -p "${G1_FAST_BENCH}"
+    export LILICORR_FAST_SERVING=1
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    echo "--- [G1 Fast 1/4] GPU Unit Tests + CUDA-Graph BEFORE/AFTER Micro-Profile & Triton Parity ---"
+    pytest tests/test_compact_k8_serving.py tests/test_g1_dspark_graft.py -v
+    python3 scripts/profile_g1_serving.py \
+      --draft-dir "${G1_EXPORT}" \
+      --output-json "${EXP_ROOT}/audits/g1_compact_k8_profile.json" \
+      --iters 200
+
+    echo "--- [G1 Fast 2/4] Fast k-Sweep Probe (k in {7, 9, 11, 13} on HumanEval+[:30], T=0.0 + T=1.0) ---"
+    for k in 7 9 11 13; do
+      echo ">>> Fast Probe k=${k} <<<"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${G1_EXPORT}" \
+        --k "${k}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites humaneval_plus \
+        --regime both \
+        --suite-caps humaneval_plus=30 \
+        --stochastic-reps 1 \
+        --output-dir "${G1_FAST_BENCH}/probe_k${k}" \
+        --manage-server
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-fast-probe(k=${k}) VRAM: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: VRAM teardown failed after fast probe k=${k} (${vram_mib} MiB)" >&2
+          exit 1
+        fi
+      fi
+    done
+
+    BEST_K="$(python3 - "${G1_FAST_BENCH}" <<'PY'
+import json, math, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+best_k, best_score = 11, -1.0
+table = {}
+for k in (7, 9, 11, 13):
+    s = json.loads((root / f"probe_k{k}" / "summary.json").read_text())["suites"]
+    tg = s["humaneval_plus_greedy"]["performance"]["decode_tps_agg"]
+    ts = s["humaneval_plus_stochastic"]["performance"]["decode_tps_agg"]
+    tau_g = s["humaneval_plus_greedy"]["spec_decode"]["tau"]
+    tau_s = s["humaneval_plus_stochastic"]["spec_decode"]["tau"]
+    score = math.sqrt(max(tg, 1e-6) * max(ts, 1e-6))
+    table[str(k)] = {
+        "greedy_tps": round(tg, 2),
+        "stoch_tps": round(ts, 2),
+        "greedy_tau": round(tau_g, 4),
+        "stoch_tau": round(tau_s, 4),
+        "greedy_ms_step": round(1000.0 * tau_g / max(tg, 1e-6), 3),
+        "stoch_ms_step": round(1000.0 * tau_s / max(ts, 1e-6), 3),
+        "geom_tps": round(score, 2),
+    }
+    if score > best_score:
+        best_score, best_k = score, k
+(root / "k_sweep_summary.json").write_text(json.dumps({"best_k": best_k, "results": table}, indent=2))
+print(f"[g1-eval-fast] k-sweep summary: {json.dumps(table)} -> BEST_K={best_k}", file=sys.stderr)
+print(best_k)
+PY
+)"
+    echo "--- [G1 Fast 3/4] Locked Single-SKU B200 Showdown at k*=${BEST_K} (HE+, MBPP+[:100], GSM8K[:50]) ---"
+    python3 src/benchmark_vllm.py \
+      --drive-root "${EXP_ROOT}" \
+      --arm run_c_lilicorr \
+      --draft-model "${G1_EXPORT}" \
+      --k "${BEST_K}" \
+      --concurrency 1 \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --max-tokens 12288 \
+      --max-model-len 16384 \
+      --max-num-batched-tokens 2048 \
+      --gpu-memory-utilization 0.90 \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --suites "humaneval_plus,mbpp_plus,ood_control" \
+      --regime both \
+      --suite-caps "mbpp_plus=100,ood_control=50" \
+      --stochastic-reps 1 \
+      --output-dir "${G1_FAST_BENCH}/run_c_g1_fast_k${BEST_K}" \
+      --manage-server
+
+    echo "--- [G1 Fast 4/4] Compare G1-Fast (k*=${BEST_K}) vs Archived B200 Run A & Run B ---"
+    python3 src/compare_runs.py \
+      --drive-root "${EXP_ROOT}" \
+      --run-a "${EXP_ROOT}/benchmarks/opt1a_b200/run_a_ar" \
+      --run-b "${EXP_ROOT}/benchmarks/opt1a_b200/run_b_dspark" \
+      --run-c "${G1_FAST_BENCH}/run_c_g1_fast_k${BEST_K}" \
+      --output-md "${G1_FAST_BENCH}/comparison_report.md"
+    echo "=== Option G1 Fast Serving Evaluation COMPLETE -> ${G1_FAST_BENCH} (k*=${BEST_K}) ==="
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \
