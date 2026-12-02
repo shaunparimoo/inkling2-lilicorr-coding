@@ -50,6 +50,7 @@ def run_vllm_native_dspark_backbone(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Execute the exact `vllm/models/inkling2/nvidia/dspark.py` 3-layer forward using vLLM's fused kernels."""
     from flashinfer.norm import fused_add_rmsnorm, rmsnorm
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.models.inkling2.nvidia.ops.dspark import (
         mix_rmsnorm,
@@ -63,12 +64,13 @@ def run_vllm_native_dspark_backbone(
     ctx_len = context_target_hidden.shape[1]
     hidden_size = anchor_embed.shape[-1]
     fuse_alpha = torch.softmax(mtp_state["fuse_weight"].float(), dim=-1).to(device=device)
-    cos_sin_cache = get_rope(
-        head_dim,
-        max_position=ctx_len + block_size + 16,
-        rope_parameters={"rope_type": "default", "rope_theta": rope_theta},
-        dtype=torch.float32,
-    ).cos_sin_cache.to(device=device)
+    with set_current_vllm_config(VllmConfig()):
+        cos_sin_cache = get_rope(
+            head_dim,
+            max_position=ctx_len + block_size + 16,
+            rope_parameters={"rope_type": "default", "rope_theta": rope_theta},
+            dtype=torch.float32,
+        ).cos_sin_cache.to(device=device)
 
     ctx_pos = torch.arange(ctx_len, device=device, dtype=torch.long)
     blk_pos = torch.arange(ctx_len, ctx_len + block_size, device=device, dtype=torch.long)
