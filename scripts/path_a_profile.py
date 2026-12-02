@@ -204,13 +204,14 @@ def profile_lilicorr_draft_pieces(draft_dir: Path, iters: int = 100) -> dict[str
 
     def _softcap_logsm_topk():
         sc = apply_softcap_and_vocab_mask(raw_logits, soft_cap=INKLING2_LOGIT_SOFT_CAP, unpadded_vocab_size=INKLING2_UNPADDED_VOCAB_SIZE)
-        lp = torch.nn.functional.log_softmax(sc, dim=-1)
-        return torch.topk(lp, k=topk, dim=-1)
+        vl = sc[..., :INKLING2_UNPADDED_VOCAB_SIZE]
+        c_logits, c_ids = torch.topk(vl, k=topk, dim=-1)
+        c_lp = c_logits - torch.logsumexp(vl, dim=-1, keepdim=True)
+        return c_lp, c_ids
 
     t_softcap_topk = _cuda_time_ms(_softcap_logsm_topk, iters=iters)
     cand_lp, cand_ids = _softcap_logsm_topk()
 
-    # Also test softcap ONLY (without full-vocab log_softmax, or topk before log_softmax? No, topk on logits gives same indices, log_softmax still needed for candidate_log_probs!)
     t_softcap_only = _cuda_time_ms(
         lambda: apply_softcap_and_vocab_mask(raw_logits, soft_cap=INKLING2_LOGIT_SOFT_CAP, unpadded_vocab_size=INKLING2_UNPADDED_VOCAB_SIZE),
         iters=iters,
@@ -223,15 +224,18 @@ def profile_lilicorr_draft_pieces(draft_dir: Path, iters: int = 100) -> dict[str
     }
 
     # --- Piece 2: 2-layer LiLiCorr candidate-lattice correlator ---
+    anchor_4d = anchor_hidden[:, None, None, :]
+
     def _correlator():
-        s_scores, p_scores = drafter.lilicorr.score_lattice(
-            candidate_token_ids=cand_ids,
-            candidate_log_probs=cand_lp,
-            pass_hidden=sample_hidden,
+        s_scores, p_scores = drafter.lilicorr(
+            candidate_token_ids=cand_ids.unsqueeze(1),
+            candidate_log_probs=cand_lp.unsqueeze(1),
+            pass_hidden=sample_hidden.unsqueeze(1),
             embed_tokens=embed_fn,
-            anchor_hidden=anchor_hidden,
+            anchor_hidden=anchor_4d,
         )
-        return drafter.lilicorr.compose_log_factors(start_scores=s_scores, pair_scores=p_scores)
+        ls, lpr = drafter.lilicorr.compose_log_factors(start_scores=s_scores, pair_scores=p_scores)
+        return ls.squeeze(1), lpr.squeeze(1)
 
     t_corr = _cuda_time_ms(_correlator, iters=iters)
     log_start, log_pair = _correlator()
@@ -332,17 +336,18 @@ def profile_lilicorr_draft_pieces(draft_dir: Path, iters: int = 100) -> dict[str
     with torch.cuda.graph(g_p1b):
         _rl = torch.nn.functional.linear(sample_hidden, lm_head_w)
         _sc = apply_softcap_and_vocab_mask(_rl, soft_cap=INKLING2_LOGIT_SOFT_CAP, unpadded_vocab_size=INKLING2_UNPADDED_VOCAB_SIZE)
-        _lp = torch.nn.functional.log_softmax(_sc, dim=-1)
-        _clp, _cid = torch.topk(_lp, k=topk, dim=-1)
+        _vl = _sc[..., :INKLING2_UNPADDED_VOCAB_SIZE]
+        _cl, _cid = torch.topk(_vl, k=topk, dim=-1)
+        _clp = _cl - torch.logsumexp(_vl, dim=-1, keepdim=True)
 
     g_p2 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_p2):
-        _ss, _ps = drafter.lilicorr.score_lattice(
-            candidate_token_ids=cand_ids,
-            candidate_log_probs=cand_lp,
-            pass_hidden=sample_hidden,
+        _ss, _ps = drafter.lilicorr(
+            candidate_token_ids=cand_ids.unsqueeze(1),
+            candidate_log_probs=cand_lp.unsqueeze(1),
+            pass_hidden=sample_hidden.unsqueeze(1),
             embed_tokens=embed_fn,
-            anchor_hidden=anchor_hidden,
+            anchor_hidden=anchor_4d,
         )
         _ls, _lpr = drafter.lilicorr.compose_log_factors(start_scores=_ss, pair_scores=_ps)
 
