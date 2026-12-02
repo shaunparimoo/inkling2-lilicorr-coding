@@ -1570,8 +1570,13 @@ if _VLLM_AVAILABLE:
             self._num_rejected = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=device
             )
-            self._step_cols = torch.arange(
-                self.num_speculative_steps, dtype=torch.int32, device=device
+            self._step_cols = (
+                torch.arange(
+                    self.num_speculative_steps, dtype=torch.int32, device=device
+                )
+                .unsqueeze(1)
+                .expand(self.num_speculative_steps, self.max_num_reqs)
+                .contiguous()
             )
             self.anchor_hidden = torch.zeros(
                 self.max_num_reqs,
@@ -1708,7 +1713,7 @@ if _VLLM_AVAILABLE:
                         "apply_temperature": True,
                         "is_drafting": True,
                         "logits_cache": draft_logits_values,
-                        "logits_cache_col": self._step_cols[s],
+                        "logits_cache_col": self._step_cols[s, :num_reqs],
                         "use_fp64": getattr(self, "use_fp64_gumbel", False),
                     }
                     if draft_logits_row_mapping is not None:

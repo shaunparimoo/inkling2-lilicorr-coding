@@ -45,6 +45,7 @@ import os
 import random
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -174,10 +175,13 @@ def slice_sample_window(
     seed: int = 42,
     window_mode: str = "prefix_tail_50_50",
     teacher_max_model_len: int = 16384,
+    block_size: int = DEFAULT_BLOCK_SIZE,
 ) -> dict[str, Any]:
     """Slice a raw or pre-extracted sample with exact alignment across `input_ids`, `assistant_mask`, and `target_hidden`.
 
     Prompt tokens are accurately masked (`False`) even on tail windows that overlap the prompt.
+    If a sampled `prefix` window has zero valid DFlash anchor positions (i.e. `prompt_len >= max_seq_len - block_size + 1`)
+    while the tail window has valid anchors, forces `tail_forced` so long prompts are never wasted as zero-loss steps.
     """
     eff_teacher_cap = max(int(teacher_max_model_len), int(max_seq_len))
     if "input_ids" in sample and "assistant_mask" in sample:
@@ -204,6 +208,15 @@ def slice_sample_window(
         seed=seed,
         window_mode=window_mode,
     )
+    if mode == "prefix" and len(full_ids) > max_seq_len:
+        eff_bs = max(int(block_size), 1)
+        prefix_anchor_end = max(start, end - eff_bs + 1)
+        if not bool(full_mask[start:prefix_anchor_end].any().item()):
+            tail_start = len(full_ids) - max_seq_len
+            tail_end = len(full_ids)
+            tail_anchor_end = max(tail_start, tail_end - eff_bs + 1)
+            if bool(full_mask[tail_start:tail_anchor_end].any().item()):
+                start, end, mode = tail_start, tail_end, "tail_forced"
     out: dict[str, Any] = {
         "window_ids": full_ids[start:end],
         "window_mask": full_mask[start:end],
@@ -299,6 +312,7 @@ def collate_right_padded_batch(
     seed: int = 42,
     window_mode: str = "prefix_tail_50_50",
     teacher_max_model_len: int = 16384,
+    block_size: int = DEFAULT_BLOCK_SIZE,
 ) -> dict[str, torch.Tensor]:
     """Right-pad variable-length trace samples with deterministic prefix/tail windowing."""
     seqs: list[list[int]] = []
@@ -318,6 +332,7 @@ def collate_right_padded_batch(
             seed=seed,
             window_mode=window_mode,
             teacher_max_model_len=teacher_max_model_len,
+            block_size=block_size,
         )
         seqs.append(sliced["window_ids"])
         masks.append(sliced["window_mask"])
@@ -1375,7 +1390,7 @@ def compute_modelopt_lilicorr_loss(
             (p.reshape(-1)[0] * 0.0 for p in drafter.parameters() if p.requires_grad),
             torch.zeros((), device=device, dtype=torch.float32),
         )
-        return zero, {"total_loss": 0.0, "origin_loss": 0.0, "lilicorr_loss": 0.0}
+        return zero, {"total_loss": 0.0, "origin_loss": 0.0, "lilicorr_loss": 0.0, "num_valid_blocks": 0}
 
     # 1. Build noise embeddings (anchor at slot 0, mask_token_id at slots 1..bs-1)
     noise_ids = torch.full((bsz, n_blocks * block_size), mask_token_id, dtype=torch.long, device=device)
@@ -1606,6 +1621,7 @@ def compute_modelopt_lilicorr_loss(
             "lilicorr_selected_minus_top1": float((sel_pref - top1_pref).item()),
             "lilicorr_oracle_prefix": float(ora_pref.item()),
             "lilicorr_logfactor_spread": float(spread.item()),
+            "num_valid_blocks": int(valid_block.sum().item()),
         }
 
     return total_loss, metrics
@@ -1630,6 +1646,91 @@ def _clean_draft_state_dict(drafter: nn.Module, dtype: torch.dtype | None = None
     return out
 
 
+class AsyncDriveSyncer:
+    """Single-worker background NVMe -> Drive (virtiofs) checkpoint syncer.
+
+    Eliminates synchronous virtiofs copy stalls (~135s per 4 GB checkpoint) during training
+    while preserving strict ordering, atomic Drive promotion, and exception propagation.
+    """
+
+    def __init__(self) -> None:
+        self._thread: threading.Thread | None = None
+        self._error: BaseException | None = None
+        self._last_dest: Path | None = None
+        self._last_sync_utc: str = ""
+        self._lock = threading.Lock()
+
+    def _raise_if_failed(self) -> None:
+        if self._error is not None:
+            err = self._error
+            self._error = None
+            raise RuntimeError(f"Async Drive checkpoint sync failed: {err}") from err
+
+    def wait(self) -> Path | None:
+        """Block until any in-flight background sync finishes and re-raise errors."""
+        t = self._thread
+        if t is not None:
+            t.join()
+            self._thread = None
+        self._raise_if_failed()
+        return self._last_dest
+
+    @property
+    def last_sync_utc(self) -> str:
+        with self._lock:
+            return self._last_sync_utc
+
+    def submit(
+        self,
+        *,
+        local_dir: Path,
+        drive_parent: Path,
+        name: str,
+        max_bytes: int,
+        keep_latest: int,
+        local_ckpt_root: Path,
+        size_bytes: int,
+    ) -> None:
+        """Wait for any prior sync, then launch background sync & post-sync local pruning."""
+        self.wait()
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            try:
+                dest = atomic_sync_dir_to_drive(
+                    local_dir=local_dir,
+                    drive_parent=drive_parent,
+                    name=name,
+                    max_bytes=max_bytes,
+                    keep_latest=keep_latest,
+                )
+                existing_local = sorted(
+                    [d for d in local_ckpt_root.iterdir() if d.is_dir() and d.name.startswith("step-")],
+                    key=lambda p: p.name,
+                )
+                while len(existing_local) > keep_latest:
+                    old_dir = existing_local.pop(0)
+                    if old_dir != local_dir:
+                        shutil.rmtree(old_dir, ignore_errors=True)
+                utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                with self._lock:
+                    self._last_dest = dest
+                    self._last_sync_utc = utc
+                LOGGER.info(
+                    "Async Drive sync finished %s (%.2f MB in %.1fs) -> %s",
+                    name,
+                    size_bytes / 1e6,
+                    time.monotonic() - t0,
+                    dest,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                self._error = exc
+                LOGGER.error("Async Drive sync failed for %s: %s", name, exc)
+
+        self._thread = threading.Thread(target=_worker, name=f"ckpt-sync-{name}", daemon=False)
+        self._thread.start()
+
+
 def save_draft_only_checkpoint(
     drafter: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -1642,6 +1743,7 @@ def save_draft_only_checkpoint(
     keep_latest: int = 2,
     samples_seen_in_epoch: int = 0,
     batch_idx_in_epoch: int = 0,
+    async_syncer: AsyncDriveSyncer | None = None,
 ) -> Path:
     """Save ONLY drafter weights + optimizer/scheduler state + mid-epoch cursor and sync atomically to Drive."""
     from safetensors.torch import save_file
@@ -1682,6 +1784,24 @@ def save_draft_only_checkpoint(
             f"Checkpoint {local_ckpt_dir} size {size_bytes / 1e9:.2f} GB >= 10 GB hard guard! "
             "Frozen target weights may have been accidentally included."
         )
+
+    if async_syncer is not None:
+        async_syncer.submit(
+            local_dir=local_ckpt_dir,
+            drive_parent=drive_ckpt_root,
+            name=ckpt_name,
+            max_bytes=MAX_CKPT_BYTES,
+            keep_latest=keep_latest,
+            local_ckpt_root=local_ckpt_root,
+            size_bytes=size_bytes,
+        )
+        LOGGER.info(
+            "Saved draft-only checkpoint %s (%.2f MB) on NVMe; queued async Drive sync -> %s",
+            ckpt_name,
+            size_bytes / 1e6,
+            drive_ckpt_root / ckpt_name,
+        )
+        return drive_ckpt_root / ckpt_name
 
     drive_dest = atomic_sync_dir_to_drive(
         local_dir=local_ckpt_dir,
@@ -1816,6 +1936,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=16384,
         help="vLLM teacher max_model_len (default 16384; supports 32768/65536 for Stage 4b).",
     )
+    parser.add_argument(
+        "--teacher-max-num-seqs",
+        type=int,
+        default=1,
+        help="vLLM teacher max_num_seqs in vllm_inline mode (default 1; set 2 for B200 B=2 preset).",
+    )
+    parser.add_argument(
+        "--teacher-max-num-batched-tokens",
+        type=int,
+        default=2048,
+        help="vLLM teacher max_num_batched_tokens in vllm_inline mode (default 2048; set 4096 for B200 B=2 preset).",
+    )
     parser.add_argument("--max-prompts", type=int, default=25000)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=8192, help="Training sequence window length (50/50 prefix/tail).")
@@ -1835,6 +1967,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="torch._dynamo.config.cache_size_limit when torch.compile is enabled (accumulated limit = max(64, 2x)).",
     )
     parser.add_argument("--ckpt-every", type=int, default=50)
+    parser.add_argument(
+        "--no-async-ckpt",
+        action="store_true",
+        help="Disable background NVMe->Drive checkpoint sync (force synchronous virtiofs sync).",
+    )
     parser.add_argument("--no-length-bucket", action="store_true", help="Disable length-bucketed batching")
     parser.add_argument("--no-compile-drafter", action="store_true", help="Disable torch.compile on drafter")
     parser.add_argument(
@@ -1864,14 +2001,17 @@ def _iter_inline_batches(
     *,
     window_mode: str = "prefix_tail_50_50",
     teacher_max_model_len: int = 16384,
+    block_size: int = DEFAULT_BLOCK_SIZE,
 ):
     collate = lambda b: collate_right_padded_batch(  # noqa: E731
         b,
         max_seq_len=max_seq_len,
+        pad_to_multiple_of=block_size,
         epoch=epoch,
         seed=seed,
         window_mode=window_mode,
         teacher_max_model_len=teacher_max_model_len,
+        block_size=block_size,
     )
     if use_length_bucket:
         sampler = LengthBucketBatchSampler(
@@ -2087,8 +2227,8 @@ def main(argv: list[str] | None = None) -> int:
         inline_teacher = VllmInkling2Teacher(
             model_id=target_model_id,
             max_model_len=teacher_max_model_len,
-            max_num_batched_tokens=2048,
-            max_num_seqs=1,
+            max_num_batched_tokens=max(int(args.teacher_max_num_batched_tokens), 1),
+            max_num_seqs=max(int(args.teacher_max_num_seqs), 1),
             gpu_memory_utilization=args.teacher_gpu_mem_util,
             seed=seed,
         )
@@ -2114,6 +2254,7 @@ def main(argv: list[str] | None = None) -> int:
     keep_latest = int(cfg.get("checkpointing", {}).get("limit", 2))
     watchdog = SoftStopWatchdog(max_hours=float(cfg.get("training", {}).get("soft_stop_hours", 20.0)))
     preemption = SpotPreemptionMonitor().install()
+    async_syncer: AsyncDriveSyncer | None = None if args.no_async_ckpt else AsyncDriveSyncer()
 
     global_step = start_step
     step_losses: list[float] = []
@@ -2121,6 +2262,14 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.monotonic()
     last_drive_sync_utc = ""
     soft_stopped = False
+
+    _TRACKED_METRIC_KEYS = (
+        "origin_loss",
+        "lilicorr_loss",
+        "lilicorr_selected_prefix",
+        "lilicorr_top1_prefix",
+        "lilicorr_oracle_prefix",
+    )
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(device)
@@ -2134,6 +2283,7 @@ def main(argv: list[str] | None = None) -> int:
         """Consume a batch stream, skipping `skip_batches` already-processed batches; returns remaining skips."""
         nonlocal global_step, samples_seen, tokens_processed, last_drive_sync_utc, soft_stopped
         nonlocal micro_in_accum, samples_in_accum, accum_loss_t, step_tokens_t, last_metrics
+        nonlocal accum_metrics_sum, accum_valid_micros
         nonlocal batch_idx_in_epoch, samples_seen_in_epoch
 
         remaining_skips = int(skip_batches)
@@ -2148,6 +2298,8 @@ def main(argv: list[str] | None = None) -> int:
                 safe_samples_in_epoch = max(0, samples_seen_in_epoch - samples_in_accum)
                 safe_samples_seen = max(0, samples_seen - samples_in_accum)
                 LOGGER.warning("Spot preemption signal (%s) received mid-step; flushing checkpoint.", preemption.received_signal)
+                if async_syncer is not None:
+                    async_syncer.wait()
                 save_draft_only_checkpoint(
                     drafter=drafter,
                     optimizer=optimizer,
@@ -2160,6 +2312,7 @@ def main(argv: list[str] | None = None) -> int:
                     keep_latest=keep_latest,
                     samples_seen_in_epoch=safe_samples_in_epoch,
                     batch_idx_in_epoch=safe_batch_idx,
+                    async_syncer=None,
                 )
                 (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
                     json.dumps(
@@ -2228,6 +2381,10 @@ def main(argv: list[str] | None = None) -> int:
             loss_scaled.backward()
             accum_loss_t.add_(loss_scaled.detach().float())
             step_tokens_t.add_(attention_mask.sum())
+            if last_metrics.get("num_valid_blocks", 1) > 0 and "lilicorr_selected_prefix" in last_metrics:
+                for mk in _TRACKED_METRIC_KEYS:
+                    accum_metrics_sum[mk] = accum_metrics_sum.get(mk, 0.0) + float(last_metrics.get(mk, 0.0))
+                accum_valid_micros += 1
             micro_in_accum += 1
             samples_in_accum += bsz
             samples_seen += bsz
@@ -2239,6 +2396,12 @@ def main(argv: list[str] | None = None) -> int:
 
             accum_loss = float(accum_loss_t.item())
             tokens_processed += int(step_tokens_t.item())
+            if accum_valid_micros > 0:
+                step_metrics = {k: v / float(accum_valid_micros) for k, v in accum_metrics_sum.items()}
+            else:
+                step_metrics = dict(last_metrics)
+            accum_metrics_sum.clear()
+            accum_valid_micros = 0
             grad_norm = float(torch.nn.utils.clip_grad_norm_(drafter.parameters(), max_grad_norm).item())
             if not math.isfinite(accum_loss) or not math.isfinite(grad_norm):
                 raise RuntimeError(f"Non-finite loss ({accum_loss}) or grad_norm ({grad_norm}) at step {global_step}")
@@ -2265,11 +2428,11 @@ def main(argv: list[str] | None = None) -> int:
                     global_step,
                     total_opt_steps,
                     step_losses[-1],
-                    last_metrics.get("origin_loss", 0.0),
-                    last_metrics.get("lilicorr_loss", 0.0),
-                    last_metrics.get("lilicorr_selected_prefix", 0.0),
-                    last_metrics.get("lilicorr_top1_prefix", 0.0),
-                    last_metrics.get("lilicorr_oracle_prefix", 0.0),
+                    step_metrics.get("origin_loss", 0.0),
+                    step_metrics.get("lilicorr_loss", 0.0),
+                    step_metrics.get("lilicorr_selected_prefix", 0.0),
+                    step_metrics.get("lilicorr_top1_prefix", 0.0),
+                    step_metrics.get("lilicorr_oracle_prefix", 0.0),
                     grad_norm,
                     lr_str,
                     tokens_processed / elapsed_s,
@@ -2279,6 +2442,7 @@ def main(argv: list[str] | None = None) -> int:
             if global_step % 10 == 0 or global_step == total_opt_steps:
                 pct = 100.0 * global_step / max(1, total_opt_steps)
                 eta_h = (elapsed_s / max(1, global_step - start_step)) * max(0, total_opt_steps - global_step) / 3600.0
+                sync_utc = (async_syncer.last_sync_utc or last_drive_sync_utc) if async_syncer is not None else last_drive_sync_utc
                 write_heartbeat(
                     heartbeat_path,
                     {
@@ -2289,14 +2453,14 @@ def main(argv: list[str] | None = None) -> int:
                         "step_or_shard": global_step,
                         "total_steps": total_opt_steps,
                         "loss": round(step_losses[-1], 5),
-                        "selected_prefix": round(last_metrics.get("lilicorr_selected_prefix", 0.0), 4),
-                        "top1_prefix": round(last_metrics.get("lilicorr_top1_prefix", 0.0), 4),
+                        "selected_prefix": round(step_metrics.get("lilicorr_selected_prefix", 0.0), 4),
+                        "top1_prefix": round(step_metrics.get("lilicorr_top1_prefix", 0.0), 4),
                         "grad_norm": round(grad_norm, 5),
                         "tok_per_sec": round(tokens_processed / elapsed_s, 1),
                         "vram_gb": round(vram_gb, 2),
                         "elapsed_h": round(elapsed_s / 3600.0, 3),
                         "eta_h": round(eta_h, 3),
-                        "last_drive_sync_utc": last_drive_sync_utc,
+                        "last_drive_sync_utc": sync_utc,
                     },
                 )
 
@@ -2313,8 +2477,10 @@ def main(argv: list[str] | None = None) -> int:
                     keep_latest=keep_latest,
                     samples_seen_in_epoch=samples_seen_in_epoch,
                     batch_idx_in_epoch=batch_idx_in_epoch,
+                    async_syncer=async_syncer,
                 )
-                last_drive_sync_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                if async_syncer is None:
+                    last_drive_sync_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
             if args.dry_run_steps > 0 and global_step >= args.dry_run_steps:
                 return 0
@@ -2322,6 +2488,8 @@ def main(argv: list[str] | None = None) -> int:
             if watchdog.should_stop() or preemption.preempted:
                 stop_tag = "preempted" if preemption.preempted else "soft_stopped"
                 LOGGER.warning("Stop triggered (%s) at %.2fh; syncing checkpoint & exiting cleanly.", stop_tag, watchdog.elapsed_hours())
+                if async_syncer is not None:
+                    async_syncer.wait()
                 save_draft_only_checkpoint(
                     drafter=drafter,
                     optimizer=optimizer,
@@ -2334,6 +2502,7 @@ def main(argv: list[str] | None = None) -> int:
                     keep_latest=keep_latest,
                     samples_seen_in_epoch=samples_seen_in_epoch,
                     batch_idx_in_epoch=batch_idx_in_epoch,
+                    async_syncer=None,
                 )
                 (args.drive_root / "checkpoints" / "RESUME_STATE.json").write_text(
                     json.dumps(
@@ -2362,6 +2531,8 @@ def main(argv: list[str] | None = None) -> int:
         accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         step_tokens_t = torch.zeros((), device=device, dtype=torch.int64)
         last_metrics: dict[str, float] = {}
+        accum_metrics_sum: dict[str, float] = {}
+        accum_valid_micros = 0
         batch_idx_in_epoch = 0
         samples_seen_in_epoch = 0
 
@@ -2395,6 +2566,7 @@ def main(argv: list[str] | None = None) -> int:
                         not args.no_length_bucket,
                         window_mode=window_mode,
                         teacher_max_model_len=teacher_max_model_len,
+                        block_size=block_size,
                     ),
                     epoch,
                     shared_weights,
@@ -2417,10 +2589,12 @@ def main(argv: list[str] | None = None) -> int:
                         collate_fn=lambda b, ep=epoch: collate_right_padded_batch(
                             b,
                             max_seq_len=max_seq_len,
+                            pad_to_multiple_of=block_size,
                             epoch=ep,
                             seed=seed,
                             window_mode=window_mode,
                             teacher_max_model_len=teacher_max_model_len,
+                            block_size=block_size,
                         ),
                     )
                     skip_this_epoch = _run_batch_stream(loader, epoch, shared_weights, skip_batches=skip_this_epoch)
@@ -2486,10 +2660,12 @@ def main(argv: list[str] | None = None) -> int:
                         collate_fn=lambda b, ep=epoch: collate_right_padded_batch(
                             b,
                             max_seq_len=max_seq_len,
+                            pad_to_multiple_of=block_size,
                             epoch=ep,
                             seed=seed,
                             window_mode=window_mode,
                             teacher_max_model_len=teacher_max_model_len,
+                            block_size=block_size,
                         ),
                     )
                     skip_this_epoch = _run_batch_stream(loader, epoch, shared_weights, skip_batches=skip_this_epoch)
@@ -2522,12 +2698,16 @@ def main(argv: list[str] | None = None) -> int:
             }
             if peak_vram_gb > vram_limit:
                 raise RuntimeError(f"Gate G4.2 FAILED: peak VRAM {peak_vram_gb:.2f} GB > {vram_limit} GB on {gpu_name}")
+            if async_syncer is not None:
+                async_syncer.wait()
             export_audit = export_bf16_drafter(drafter, cfg, LOCAL_WORK, drive_ckpt_root)
             g42_report["export_audit"] = export_audit
             print(json.dumps(g42_report, indent=2))
             return 0
 
         if not soft_stopped:
+            if async_syncer is not None:
+                async_syncer.wait()
             save_draft_only_checkpoint(
                 drafter=drafter,
                 optimizer=optimizer,
@@ -2540,6 +2720,7 @@ def main(argv: list[str] | None = None) -> int:
                 keep_latest=keep_latest,
                 samples_seen_in_epoch=0,
                 batch_idx_in_epoch=0,
+                async_syncer=None,
             )
             audit = export_bf16_drafter(drafter, cfg, LOCAL_WORK, drive_ckpt_root)
             write_heartbeat(
@@ -2554,6 +2735,8 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
     finally:
+        if async_syncer is not None:
+            async_syncer.wait()
         preemption.uninstall()
         if inline_teacher is not None:
             inline_teacher.close()

@@ -385,11 +385,31 @@ def collect_hardware_and_git_metadata() -> dict[str, Any]:
     }
 
 
+def parse_suite_caps(spec: str | None) -> dict[str, int]:
+    """Parse comma-separated `suite=N` caps (e.g., `mbpp_plus=100,ood_control=50`)."""
+    caps: dict[str, int] = {}
+    if not spec:
+        return caps
+    for raw in str(spec).split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid --suite-caps entry {item!r}; expected suite=N.")
+        k, v = item.split("=", 1)
+        k = k.strip()
+        n = int(v.strip())
+        if n > 0:
+            caps[k] = n
+    return caps
+
+
 def load_suite_tasks(
     suite: str,
     drive_root: Path,
     smoke: bool = False,
     max_tasks_per_suite: int = DEFAULT_MAX_TASKS_PER_SUITE,
+    suite_caps: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Load benchmark tasks for the requested suite.
 
@@ -398,6 +418,8 @@ def load_suite_tasks(
     """
     if smoke:
         limit: int | None = 5
+    elif suite_caps and suite in suite_caps and suite_caps[suite] > 0:
+        limit = int(suite_caps[suite])
     elif suite == "lcb_code_gen" and max_tasks_per_suite and max_tasks_per_suite > 0:
         limit = int(max_tasks_per_suite)
     else:
@@ -867,6 +889,8 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
         max_num_batched_tokens = int(getattr(args, "max_num_batched_tokens", DEFAULT_MAX_NUM_BATCHED_TOKENS))
         gpu_memory_utilization = float(getattr(args, "gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION))
         max_tasks_per_suite = int(getattr(args, "max_tasks_per_suite", DEFAULT_MAX_TASKS_PER_SUITE))
+        suite_caps = parse_suite_caps(getattr(args, "suite_caps", None))
+        stochastic_reps_override = getattr(args, "stochastic_reps", None)
         draft_model = getattr(args, "draft_model", None)
         draft_sample_method = DEFAULT_DRAFT_SAMPLE_METHOD if args.arm in ("run_b_dspark", "run_c_lilicorr") else None
         expected_serve_cmd: list[str] | None = None
@@ -899,6 +923,8 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
             "reasoning_effort": args.reasoning_effort,
             "max_tokens": args.max_tokens,
             "max_tasks_per_suite": max_tasks_per_suite,
+            "suite_caps": suite_caps or None,
+            "stochastic_reps": int(stochastic_reps_override) if stochastic_reps_override is not None else None,
             "seed": args.seed,
             "smoke": args.smoke,
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -942,16 +968,21 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
                     args.drive_root,
                     smoke=args.smoke,
                     max_tasks_per_suite=max_tasks_per_suite,
+                    suite_caps=suite_caps,
                 )
                 reps = 1
                 if regime == "stochastic" and not args.smoke:
-                    if suite == "humaneval_plus":
+                    if stochastic_reps_override is not None:
+                        reps = max(1, int(stochastic_reps_override))
+                    elif suite == "humaneval_plus":
                         reps = 3
                     elif suite == "mbpp_plus":
                         reps = 2
-                        tasks = tasks[:150]
+                        if "mbpp_plus" not in suite_caps:
+                            tasks = tasks[:150]
                     elif suite == "lcb_code_gen":
-                        tasks = tasks[:100]
+                        if "lcb_code_gen" not in suite_caps:
+                            tasks = tasks[:100]
 
                 pre_suite = await wait_for_quiescence(session, args.base_url)
                 suite_records: list[dict[str, Any]] = []
@@ -1110,6 +1141,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_MAX_TASKS_PER_SUITE,
         help="Deterministic cap for large suites like lcb_code_gen (default: 200; 0 = uncapped)",
+    )
+    parser.add_argument(
+        "--suite-caps",
+        type=str,
+        default=None,
+        help="Optional comma-separated per-suite caps (e.g. 'mbpp_plus=100,ood_control=50')",
+    )
+    parser.add_argument(
+        "--stochastic-reps",
+        type=int,
+        default=None,
+        help="Optional override for stochastic (T=1.0) replicates per prompt (default: 3 HE+, 2 MBPP+, 1 others)",
     )
     parser.add_argument(
         "--manage-server",

@@ -853,6 +853,87 @@ PY
       "$@"
     ;;
 
+  train-25k-b200|train-71k-b200)
+    B200_MAX_PROMPTS=25000
+    if [[ "${cmd}" == "train-71k-b200" ]]; then
+      B200_MAX_PROMPTS=79000
+    fi
+    echo "=== B200 Training Preset (${cmd}): max_prompts=${B200_MAX_PROMPTS} x 4 ep (B=2, GA=32, teacher seqs=2/toks=4096, async ckpt every 50) ==="
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --config configs/lilicorr_inkling2_mini.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 4096 \
+      --max-prompts "${B200_MAX_PROMPTS}" \
+      --epochs 4 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 512 \
+      --lm-head-chunk-blocks 512 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 8192 \
+      --ckpt-every 50 \
+      --resume \
+      "$@"
+    ;;
+
+  option1a-showdown)
+    SHOWDOWN_ROOT="${SHOWDOWN_ROOT:-${EXP_ROOT}/benchmarks/opt1a_b200}"
+    STOCHASTIC_REPS="${STOCHASTIC_REPS:-1}"
+    echo "=== Option 1A: Fast Single-SKU B200 Showdown (Run A AR vs Run B DSpark vs Run C LiLiCorr, c=1, k=7, reps=${STOCHASTIC_REPS}) ==="
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+    mkdir -p "${SHOWDOWN_ROOT}"
+
+    SHOWDOWN_ARMS=(run_a_ar run_b_dspark run_c_lilicorr)
+    for idx in "${!SHOWDOWN_ARMS[@]}"; do
+      arm="${SHOWDOWN_ARMS[${idx}]}"
+      echo "--- Option 1A arm $((idx + 1))/3: ${arm} ---"
+      EXTRA_ARM_ARGS=()
+      if [[ "${arm}" == "run_c_lilicorr" ]]; then
+        EXTRA_ARM_ARGS=(--draft-model "${EXP_ROOT}/checkpoints/final_lilicorr_export")
+      fi
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm "${arm}" \
+        --k 7 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus,ood_control" \
+        --regime both \
+        --suite-caps "mbpp_plus=100,ood_control=50" \
+        --stochastic-reps "${STOCHASTIC_REPS}" \
+        --output-dir "${SHOWDOWN_ROOT}/${arm}" \
+        --manage-server \
+        "${EXTRA_ARM_ARGS[@]}" \
+        "$@"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${arm} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${arm} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    done
+
+    echo "--- Option 1A: Running compare_runs.py across A / B / C ---"
+    python3 src/compare_runs.py \
+      --drive-root "${EXP_ROOT}" \
+      --run-a "${SHOWDOWN_ROOT}/run_a_ar" \
+      --run-b "${SHOWDOWN_ROOT}/run_b_dspark" \
+      --run-c "${SHOWDOWN_ROOT}/run_c_lilicorr" \
+      --output-md "${SHOWDOWN_ROOT}/comparison_report.md"
+    echo "=== Option 1A Showdown COMPLETE -> ${SHOWDOWN_ROOT} ==="
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \
@@ -931,6 +1012,9 @@ Commands (all write RC=<exit_code> to DONE_FLAG on EXIT):
   extract-25k       Extract Option C NVFP4 hidden-state chunks for 25K traces
   gate2-train-ab    Run ~2-min pre-train-25k speed A/B (cb=64/dynamo=8 vs cb=512/dynamo=64, 80 micro-batches/arm)
   train-25k         Train 25K x 4 ep LiLiCorr drafter on RTX PRO 6000 (Gate 2: max_seq_len=8192, anchors=512, cb=512, dynamo=64, GBS=64)
+  train-25k-b200    Train 25K x 4 ep on B200 (B=2, GA=32, teacher seqs=2/toks=4096, async ckpt every 50)
+  train-71k-b200    Train full ~79K x 4 ep on B200 (B=2, GA=32, teacher seqs=2/toks=4096, async ckpt every 50)
+  option1a-showdown Run locked single-SKU B200 A/B/C showdown (HE+, MBPP+[:100], GSM8K[:50], c=1, k=7) + compare
   reset-train-state Clear local SSD /tmp/lilicorr_work/checkpoints before a fresh step-0 training run
   traces-71k        Generate full ~78.9K (90/10) traces (Gate 3)
   offline-verify    Run 30-prompt offline verification harness (Gate G5.1; alias: verify)
