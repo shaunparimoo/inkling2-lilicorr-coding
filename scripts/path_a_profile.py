@@ -158,15 +158,22 @@ def profile_lilicorr_draft_pieces(draft_dir: Path, iters: int = 100) -> dict[str
         INKLING2_LOGIT_SOFT_CAP,
         INKLING2_UNPADDED_VOCAB_SIZE,
         INKLING2_VOCAB_SIZE,
+        Inkling2LiLiCorrSpec,
         StandaloneInkling2LiLiCorrDraft,
+        _apply_rotary_pos_emb,
+        _build_rope_cos_sin,
         apply_softcap_and_vocab_mask,
         scatter_lattice_conditional_logits,
     )
+    from safetensors.torch import load_file
 
     device = torch.device("cuda")
     dtype = torch.bfloat16
 
-    drafter = StandaloneInkling2LiLiCorrDraft.from_pretrained(draft_dir, device=device, dtype=dtype).eval()
+    spec = Inkling2LiLiCorrSpec.from_dict(json.loads((draft_dir / "config.json").read_text(encoding="utf-8")))
+    drafter = StandaloneInkling2LiLiCorrDraft(spec).to(device=device, dtype=dtype).eval()
+    sd = load_file(str(draft_dir / "model.safetensors"), device=str(device))
+    drafter.load_state_dict(sd, strict=False)
     lm_head_w = torch.randn((INKLING2_VOCAB_SIZE, INKLING2_HIDDEN_SIZE), device=device, dtype=dtype) * 0.02
     embed_w = torch.randn((INKLING2_VOCAB_SIZE, INKLING2_HIDDEN_SIZE), device=device, dtype=dtype) * 0.02
 
@@ -368,15 +375,14 @@ def profile_lilicorr_draft_pieces(draft_dir: Path, iters: int = 100) -> dict[str
         kv_cache = []
         ctx_pos = pos_ids[:, :ctx_len]
         qry_pos = pos_ids[:, ctx_len:]
-        from patches.vllm_inkling2_lilicorr import _apply_rotary, _rotary_cos_sin
 
-        cos_k, sin_k = _rotary_cos_sin(ctx_pos, drafter.spec.head_dim, drafter.spec.rope_theta, dtype)
-        cos_q, sin_q = _rotary_cos_sin(qry_pos, drafter.spec.head_dim, drafter.spec.rope_theta, dtype)
+        cos_k, sin_k = _build_rope_cos_sin(ctx_pos, drafter.spec.head_dim, drafter.spec.rope_theta, dtype)
+        cos_q, sin_q = _build_rope_cos_sin(qry_pos, drafter.spec.head_dim, drafter.spec.rope_theta, dtype)
         for layer in drafter.layers:
             attn = layer.self_attn
-            k_c = attn.k_norm(attn.k_proj(ctx_proj).view(bsz, ctx_len, attn.num_kv_heads, attn.head_dim))
-            k_c = _apply_rotary(k_c, cos_k, sin_k)
-            v_c = attn.v_proj(ctx_proj).view(bsz, ctx_len, attn.num_kv_heads, attn.head_dim)
+            k_c = attn.k_norm(attn.k_proj(ctx_proj).view(bsz, ctx_len, attn.num_kv_heads, attn.head_dim)).transpose(1, 2)
+            k_c = _apply_rotary_pos_emb(k_c, cos_k, sin_k)
+            v_c = attn.v_proj(ctx_proj).view(bsz, ctx_len, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
             kv_cache.append((k_c, v_c))
 
         def _run_n_layers_cached(n_layers: int):
@@ -387,19 +393,19 @@ def profile_lilicorr_draft_pieces(draft_dir: Path, iters: int = 100) -> dict[str
                 k_cached, v_cached = kv_cache[li]
                 residual = h
                 h_n = layer.input_layernorm(h)
-                q = attn.q_norm(attn.q_proj(h_n).view(bsz, block_size, attn.num_heads, attn.head_dim))
-                k_q = attn.k_norm(attn.k_proj(h_n).view(bsz, block_size, attn.num_kv_heads, attn.head_dim))
-                v_q = attn.v_proj(h_n).view(bsz, block_size, attn.num_kv_heads, attn.head_dim)
-                q = _apply_rotary(q, cos_q, sin_q)
-                k_q = _apply_rotary(k_q, cos_q, sin_q)
-                k_full = torch.cat([k_cached, k_q], dim=1)
-                v_full = torch.cat([v_cached, v_q], dim=1)
+                q = attn.q_norm(attn.q_proj(h_n).view(bsz, block_size, attn.num_heads, attn.head_dim)).transpose(1, 2)
+                k_q = attn.k_norm(attn.k_proj(h_n).view(bsz, block_size, attn.num_kv_heads, attn.head_dim)).transpose(1, 2)
+                v_q = attn.v_proj(h_n).view(bsz, block_size, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+                q = _apply_rotary_pos_emb(q, cos_q, sin_q)
+                k_q = _apply_rotary_pos_emb(k_q, cos_q, sin_q)
+                k_full = torch.cat([k_cached, k_q], dim=2)
+                v_full = torch.cat([v_cached, v_q], dim=2)
                 if attn.num_kv_heads != attn.num_heads:
                     rep = attn.num_heads // attn.num_kv_heads
-                    k_full = k_full.repeat_interleave(rep, dim=2)
-                    v_full = v_full.repeat_interleave(rep, dim=2)
+                    k_full = k_full.repeat_interleave(rep, dim=1)
+                    v_full = v_full.repeat_interleave(rep, dim=1)
                 attn_out = torch.nn.functional.scaled_dot_product_attention(
-                    q.transpose(1, 2), k_full.transpose(1, 2), v_full.transpose(1, 2), is_causal=False
+                    q, k_full, v_full, is_causal=False
                 )
                 attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, block_size, -1)
                 h = residual + attn.o_proj(attn_out)
