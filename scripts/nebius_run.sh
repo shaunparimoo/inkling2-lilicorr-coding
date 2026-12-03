@@ -1308,7 +1308,7 @@ PY
       --init-from "${G1_P1_EXPORT}" \
       --backbone-lr 7.5e-5 \
       --lilicorr-lr 2.5e-4 \
-      --max-prompts 80000 \
+      --max-prompts 100000 \
       --epochs 2 \
       --micro-batch-size 2 \
       --grad-accum 32 \
@@ -1317,7 +1317,8 @@ PY
       --dynamo-cache-limit 64 \
       --max-seq-len 8192 \
       --ckpt-every 50 \
-      --resume
+      --resume \
+      "$@"
     echo "=== Option G1-79K Training COMPLETE -> ${G1_79K_EXPORT} ==="
     ;;
 
