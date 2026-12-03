@@ -934,6 +934,125 @@ PY
     echo "=== Option 1A Showdown COMPLETE -> ${SHOWDOWN_ROOT} ==="
     ;;
 
+  option1b-baselines)
+    OPT1B_ROOT="${OPT1B_ROOT:-${EXP_ROOT}/benchmarks/opt1b_b200}"
+    OPT1B_LCB_CAP="${OPT1B_LCB_CAP:-100}"
+    OPT1B_STOCH_REPS="${OPT1B_STOCH_REPS:-3}"
+    mkdir -p "${OPT1B_ROOT}/batched"
+    echo "=== Option 1B Paper-Grade B200 Baselines (Run B DSpark k=7 + Run A AR: c=1 full suites + c=16/32 batched + EvalPlus) -> ${OPT1B_ROOT} ==="
+
+    _check_vram_teardown() {
+      local label="$1"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        local vram_mib
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${label} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${label} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    }
+
+    # Run B (Bundled DSpark k=7) first (~2h) for early end-to-end validation, then Run A (Pure AR, ~5h)
+    for arm in run_b_dspark run_a_ar; do
+      ARM_DIR="${OPT1B_ROOT}/${arm}"
+      if [[ -f "${ARM_DIR}/summary.json" ]]; then
+        echo "--- [Option 1B c=1] ${arm} already has summary.json; skipping ---"
+      else
+        echo "--- [Option 1B c=1] Running ${arm} (HE+ 164, MBPP+ 378, LCB ${OPT1B_LCB_CAP}, GSM8K 100; T=0.0 + ${OPT1B_STOCH_REPS}x T=1.0) ---"
+        python3 src/benchmark_vllm.py \
+          --drive-root "${EXP_ROOT}" \
+          --arm "${arm}" \
+          --k 7 \
+          --concurrency 1 \
+          --reasoning-effort "${REASONING_EFFORT}" \
+          --max-tokens 12288 \
+          --max-model-len 16384 \
+          --max-num-batched-tokens 2048 \
+          --gpu-memory-utilization 0.90 \
+          --cudagraph-mode "${CUDAGRAPH_MODE}" \
+          --suites "humaneval_plus,mbpp_plus,lcb_code_gen,ood_control" \
+          --regime both \
+          --suite-caps "lcb_code_gen=${OPT1B_LCB_CAP}" \
+          --stochastic-reps "${OPT1B_STOCH_REPS}" \
+          --output-dir "${ARM_DIR}" \
+          --manage-server \
+          "$@"
+        _check_vram_teardown "${arm}_c1"
+      fi
+
+      for conc in 16 32; do
+        BATCH_DIR="${OPT1B_ROOT}/batched/${arm}_c${conc}"
+        if [[ -f "${BATCH_DIR}/summary.json" ]]; then
+          echo "--- [Option 1B batched] ${arm} c=${conc} already has summary.json; skipping ---"
+        else
+          echo "--- [Option 1B batched] Running ${arm} c=${conc} (HE+ 164, T=0.0 + T=1.0) ---"
+          python3 src/benchmark_vllm.py \
+            --drive-root "${EXP_ROOT}" \
+            --arm "${arm}" \
+            --k 7 \
+            --concurrency "${conc}" \
+            --reasoning-effort "${REASONING_EFFORT}" \
+            --max-tokens 12288 \
+            --max-model-len 16384 \
+            --max-num-batched-tokens 2048 \
+            --gpu-memory-utilization 0.90 \
+            --cudagraph-mode "${CUDAGRAPH_MODE}" \
+            --suites "humaneval_plus" \
+            --regime both \
+            --stochastic-reps 1 \
+            --output-dir "${BATCH_DIR}" \
+            --manage-server \
+            "$@"
+          _check_vram_teardown "${arm}_c${conc}"
+        fi
+      done
+    done
+
+    echo "--- [Option 1B] Verifying token_accounting_ok <= 2% across all Run B suites ---"
+    python3 - "${OPT1B_ROOT}" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+failed = []
+for rel in ("run_b_dspark", "batched/run_b_dspark_c16", "batched/run_b_dspark_c32"):
+    p = root / rel / "summary.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    for sk, sv in d.get("suites", {}).items():
+        ok = bool(sv.get("token_accounting_ok", False))
+        err = sv.get("token_accounting_rel_err")
+        print(f"  [acct] {rel}/{sk}: ok={ok} rel_err={err} tau={sv['spec_decode']['tau']:.4f}")
+        if not ok:
+            failed.append((rel, sk, err))
+if failed:
+    raise SystemExit(f"ERROR: token_accounting_ok FAILED on {failed}")
+PY
+
+    echo "--- [Option 1B] Sanitizing & running official EvalPlus grading (Base + Plus) on full HE+ (164) & MBPP+ (378) greedy ---"
+    for arm in run_b_dspark run_a_ar; do
+      ARM_DIR="${OPT1B_ROOT}/${arm}"
+      for ds_pair in "humaneval_plus:humaneval" "mbpp_plus:mbpp"; do
+        suite_name="${ds_pair%%:*}"
+        ep_ds="${ds_pair##*:}"
+        raw_samples="${ARM_DIR}/${suite_name}_greedy_samples.jsonl"
+        san_samples="${ARM_DIR}/${suite_name}_greedy_samples-sanitized.jsonl"
+        eval_json="${ARM_DIR}/${suite_name}_greedy_samples-sanitized_eval_results.json"
+        if [[ -f "${raw_samples}" ]]; then
+          if [[ ! -f "${san_samples}" ]]; then
+            evalplus.sanitize --samples "${raw_samples}" || true
+          fi
+          if [[ -f "${san_samples}" && ! -f "${eval_json}" ]]; then
+            evalplus.evaluate --dataset "${ep_ds}" --samples "${san_samples}" --parallel 16 || true
+          elif [[ ! -f "${san_samples}" && ! -f "${ARM_DIR}/${suite_name}_greedy_samples_eval_results.json" ]]; then
+            evalplus.evaluate --dataset "${ep_ds}" --samples "${raw_samples}" --parallel 16 || true
+          fi
+        fi
+      done
+    done
+    echo "=== Option 1B Baselines COMPLETE -> ${OPT1B_ROOT} ==="
+    ;;
+
   g1-gate40-dryrun)
     echo "=== Option G1 Pre-Flight: PyTorch Tests + Gate G4.0 Bit-Exact Parity + G4.2 10-Step Dry-Run + vLLM k=15 Smoke ==="
     python3 patches/apply_vllm_lilicorr_patch.py --apply

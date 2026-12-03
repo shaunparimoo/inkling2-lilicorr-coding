@@ -298,12 +298,16 @@ def verify_token_accounting(
     return rel_err <= tolerance, rel_err
 
 
-def compute_latency_and_throughput(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute Aggregate Decode TPS, E2E TPS, TTFT (mean/P50/P95), and TPOT."""
+def compute_latency_and_throughput(
+    records: list[dict[str, Any]],
+    wall_clock_s: float | None = None,
+) -> dict[str, Any]:
+    """Compute Aggregate Decode TPS, E2E TPS, TTFT (mean/P50/P95), TPOT, and optional system wall-clock TPS."""
     if not records:
-        return {
+        out = {
             "num_requests": 0,
             "excluded_short_decode": 0,
+            "total_output_tokens": 0,
             "decode_tps_agg": 0.0,
             "e2e_tps_agg": 0.0,
             "ttft_ms_mean": 0.0,
@@ -312,6 +316,11 @@ def compute_latency_and_throughput(records: list[dict[str, Any]]) -> dict[str, A
             "tpot_ms_mean": 0.0,
             "tpot_ms_p50": 0.0,
         }
+        if wall_clock_s is not None and wall_clock_s > 0.0:
+            out["suite_wall_clock_s"] = round(float(wall_clock_s), 5)
+            out["system_output_tps"] = 0.0
+            out["system_decode_tps"] = 0.0
+        return out
 
     ttfts = [float(r["ttft_ms"]) for r in records if r.get("ttft_ms") is not None]
     tpots = [float(r["tpot_ms"]) for r in records if r.get("tpot_ms") is not None and int(r.get("output_tokens", 0)) > 1]
@@ -335,9 +344,10 @@ def compute_latency_and_throughput(records: list[dict[str, Any]]) -> dict[str, A
     ttfts_sorted = sorted(ttfts) if ttfts else [0.0]
     p95_idx = min(len(ttfts_sorted) - 1, int(0.95 * (len(ttfts_sorted) - 1)))
 
-    return {
+    out = {
         "num_requests": len(records),
         "excluded_short_decode": excluded_short,
+        "total_output_tokens": e2e_toks,
         "decode_tps_agg": (decode_toks / decode_time_s) if decode_time_s > 0.0 else 0.0,
         "e2e_tps_agg": (e2e_toks / e2e_time_s) if e2e_time_s > 0.0 else 0.0,
         "ttft_ms_mean": statistics.fmean(ttfts) if ttfts else 0.0,
@@ -346,6 +356,11 @@ def compute_latency_and_throughput(records: list[dict[str, Any]]) -> dict[str, A
         "tpot_ms_mean": statistics.fmean(tpots) if tpots else 0.0,
         "tpot_ms_p50": statistics.median(tpots) if tpots else 0.0,
     }
+    if wall_clock_s is not None and wall_clock_s > 0.0:
+        out["suite_wall_clock_s"] = round(float(wall_clock_s), 5)
+        out["system_output_tps"] = e2e_toks / float(wall_clock_s)
+        out["system_decode_tps"] = decode_toks / float(wall_clock_s)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -984,6 +999,11 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
                         if "lcb_code_gen" not in suite_caps:
                             tasks = tasks[:100]
 
+                existing_for_suite = [
+                    r
+                    for r in existing_records
+                    if str(r.get("suite")) == suite and str(r.get("regime", "greedy")) == regime
+                ]
                 pre_suite = await wait_for_quiescence(session, args.base_url)
                 suite_records: list[dict[str, Any]] = []
                 sem = asyncio.Semaphore(max(1, args.concurrency))
@@ -1061,15 +1081,49 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
                             )
 
                 coros = [run_one(task, rep, idx) for rep in range(reps) for idx, task in enumerate(tasks)]
+                suite_t0 = time.perf_counter()
                 await asyncio.gather(*coros)
+                suite_wall_s = max(1e-6, time.perf_counter() - suite_t0)
 
                 post_suite = await wait_for_quiescence(session, args.base_url)
                 spec_suite = compute_spec_decode_metrics(pre_suite, post_suite, is_ar=is_ar)
-                perf_suite = compute_latency_and_throughput(suite_records)
-                acct_ok, acct_err = verify_token_accounting(
-                    spec_suite["delta_accepted_tokens"],
-                    spec_suite["delta_drafts"],
-                    [r["output_tokens"] for r in suite_records],
+                all_suite_records = existing_for_suite + suite_records
+                if existing_for_suite and args.concurrency == 1 and not is_ar:
+                    # Reconstruct full-suite spec decode counters across resumed + new requests
+                    tot_drafts = sum(float(r.get("spec_drafts", 0.0)) for r in all_suite_records)
+                    tot_draft_toks = sum(float(r.get("spec_draft_tokens", 0.0)) for r in all_suite_records)
+                    tot_acc = sum(float(r.get("spec_accepted_tokens", 0.0)) for r in all_suite_records)
+                    per_pos_sum: dict[str, float] = {}
+                    for r in all_suite_records:
+                        for p, v in (r.get("spec_accepted_per_pos") or {}).items():
+                            per_pos_sum[str(p)] = per_pos_sum.get(str(p), 0.0) + float(v)
+                    spec_suite_full = {
+                        "delta_drafts": tot_drafts,
+                        "delta_draft_tokens": tot_draft_toks,
+                        "delta_accepted_tokens": tot_acc,
+                        "delta_accepted_per_pos": per_pos_sum,
+                        "delta_prefix_cache_hits": sum(float(r.get("prefix_cache_hits", 0.0)) for r in all_suite_records),
+                        "delta_prefix_cache_queries": sum(float(r.get("prefix_cache_queries", 0.0)) for r in all_suite_records),
+                        "tau": (1.0 + tot_acc / tot_drafts) if tot_drafts > 0.0 else 1.0,
+                        "alpha": (tot_acc / tot_draft_toks) if tot_draft_toks > 0.0 else 0.0,
+                        "per_position_acceptance": (
+                            {p: v / tot_drafts for p, v in per_pos_sum.items()} if tot_drafts > 0.0 else {}
+                        ),
+                        "prefix_cache_hit_rate": 0.0,
+                    }
+                    acct_ok, acct_err = verify_token_accounting(
+                        tot_acc, tot_drafts, [r["output_tokens"] for r in all_suite_records]
+                    )
+                    spec_suite = spec_suite_full
+                else:
+                    acct_ok, acct_err = verify_token_accounting(
+                        spec_suite["delta_accepted_tokens"],
+                        spec_suite["delta_drafts"],
+                        [r["output_tokens"] for r in suite_records],
+                    )
+                perf_suite = compute_latency_and_throughput(
+                    all_suite_records,
+                    wall_clock_s=(suite_wall_s if not existing_for_suite else None),
                 )
 
                 suite_key = f"{suite}_{regime}"
@@ -1081,10 +1135,10 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
                 }
 
                 # Emit EvalPlus samples.jsonl using parser-separated `content_text`
-                if suite in ("humaneval_plus", "mbpp_plus") and suite_records:
+                if suite in ("humaneval_plus", "mbpp_plus") and all_suite_records:
                     samples_path = output_dir / f"{suite}_{regime}_samples.jsonl"
                     with open(samples_path, "w", encoding="utf-8") as sf:
-                        for r in suite_records:
+                        for r in all_suite_records:
                             sf.write(json.dumps({"task_id": r["task_id"], "solution": r["content_text"]}) + "\n")
 
                 write_heartbeat(
