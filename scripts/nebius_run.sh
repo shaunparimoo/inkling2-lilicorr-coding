@@ -1053,6 +1053,228 @@ PY
     echo "=== Option 1B Baselines COMPLETE -> ${OPT1B_ROOT} ==="
     ;;
 
+  option1b-runc)
+    G1_79K_EXPORT="${G1_79K_EXPORT:-${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export}"
+    OPT1B_ROOT="${OPT1B_ROOT:-${EXP_ROOT}/benchmarks/opt1b_b200}"
+    OPT1B_LCB_CAP="${OPT1B_LCB_CAP:-100}"
+    OPT1B_STOCH_REPS="${OPT1B_STOCH_REPS:-3}"
+    KSWEEP_JSON="${KSWEEP_JSON:-${EXP_ROOT}/benchmarks/g1_79k_b200/k_sweep_summary.json}"
+    export LILICORR_FAST_SERVING=1
+    mkdir -p "${OPT1B_ROOT}/batched"
+
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    if [[ -z "${BEST_K_FIXED:-}" || -z "${BEST_K_GREEDY:-}" || -z "${BEST_K_STOCH:-}" ]]; then
+      if [[ ! -f "${KSWEEP_JSON}" ]]; then
+        echo "ERROR: Missing ${KSWEEP_JSON} and BEST_K_* not explicitly set." >&2
+        exit 1
+      fi
+      read -r _kf _kg _ks <<< "$(python3 - "${KSWEEP_JSON}" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1], encoding="utf-8").read())
+print(d["best_k_fixed"], d["best_k_greedy"], d["best_k_stoch"])
+PY
+)"
+      BEST_K_FIXED="${BEST_K_FIXED:-${_kf}}"
+      BEST_K_GREEDY="${BEST_K_GREEDY:-${_kg}}"
+      BEST_K_STOCH="${BEST_K_STOCH:-${_ks}}"
+    fi
+
+    echo "=== Option 1B Paper-Grade B200 Run C (79K G1-Fast: fixed k=${BEST_K_FIXED}, greedy k=${BEST_K_GREEDY}, stoch k=${BEST_K_STOCH}) -> ${OPT1B_ROOT} ==="
+
+    _check_vram_teardown_runc() {
+      local label="$1"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        local vram_mib
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${label} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${label} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    }
+
+    FIXED_DIR="${OPT1B_ROOT}/run_c_lilicorr_k${BEST_K_FIXED}"
+    if [[ -f "${FIXED_DIR}/summary.json" ]]; then
+      echo "--- [Option 1B Run C c=1 fixed k=${BEST_K_FIXED}] already has summary.json; skipping ---"
+    else
+      echo "--- [Option 1B Run C c=1 fixed k=${BEST_K_FIXED}] HE+ 164, MBPP+ 378, LCB ${OPT1B_LCB_CAP}, GSM8K 100; T=0.0 + ${OPT1B_STOCH_REPS}x T=1.0 ---"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${G1_79K_EXPORT}" \
+        --k "${BEST_K_FIXED}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus,lcb_code_gen,ood_control" \
+        --regime both \
+        --suite-caps "lcb_code_gen=${OPT1B_LCB_CAP}" \
+        --stochastic-reps "${OPT1B_STOCH_REPS}" \
+        --output-dir "${FIXED_DIR}" \
+        --manage-server \
+        "$@"
+      _check_vram_teardown_runc "run_c_fixed_k${BEST_K_FIXED}"
+    fi
+
+    if [[ "${BEST_K_GREEDY}" != "${BEST_K_FIXED}" ]]; then
+      GREEDY_DIR="${OPT1B_ROOT}/run_c_lilicorr_greedy_k${BEST_K_GREEDY}"
+      if [[ -f "${GREEDY_DIR}/summary.json" ]]; then
+        echo "--- [Option 1B Run C greedy k=${BEST_K_GREEDY}] already has summary.json; skipping ---"
+      else
+        echo "--- [Option 1B Run C greedy k=${BEST_K_GREEDY}] HE+ 164, MBPP+ 378, LCB ${OPT1B_LCB_CAP}, GSM8K 100; T=0.0 ---"
+        python3 src/benchmark_vllm.py \
+          --drive-root "${EXP_ROOT}" \
+          --arm run_c_lilicorr \
+          --draft-model "${G1_79K_EXPORT}" \
+          --k "${BEST_K_GREEDY}" \
+          --concurrency 1 \
+          --reasoning-effort "${REASONING_EFFORT}" \
+          --max-tokens 12288 \
+          --max-model-len 16384 \
+          --max-num-batched-tokens 2048 \
+          --gpu-memory-utilization 0.90 \
+          --cudagraph-mode "${CUDAGRAPH_MODE}" \
+          --suites "humaneval_plus,mbpp_plus,lcb_code_gen,ood_control" \
+          --regime greedy \
+          --suite-caps "lcb_code_gen=${OPT1B_LCB_CAP}" \
+          --stochastic-reps 1 \
+          --output-dir "${GREEDY_DIR}" \
+          --manage-server \
+          "$@"
+        _check_vram_teardown_runc "run_c_greedy_k${BEST_K_GREEDY}"
+      fi
+    fi
+
+    if [[ "${BEST_K_STOCH}" != "${BEST_K_FIXED}" ]]; then
+      STOCH_DIR="${OPT1B_ROOT}/run_c_lilicorr_stochastic_k${BEST_K_STOCH}"
+      if [[ -f "${STOCH_DIR}/summary.json" ]]; then
+        echo "--- [Option 1B Run C stochastic k=${BEST_K_STOCH}] already has summary.json; skipping ---"
+      else
+        echo "--- [Option 1B Run C stochastic k=${BEST_K_STOCH}] HE+ 164, MBPP+ 378, LCB ${OPT1B_LCB_CAP}; ${OPT1B_STOCH_REPS}x T=1.0 ---"
+        python3 src/benchmark_vllm.py \
+          --drive-root "${EXP_ROOT}" \
+          --arm run_c_lilicorr \
+          --draft-model "${G1_79K_EXPORT}" \
+          --k "${BEST_K_STOCH}" \
+          --concurrency 1 \
+          --reasoning-effort "${REASONING_EFFORT}" \
+          --max-tokens 12288 \
+          --max-model-len 16384 \
+          --max-num-batched-tokens 2048 \
+          --gpu-memory-utilization 0.90 \
+          --cudagraph-mode "${CUDAGRAPH_MODE}" \
+          --suites "humaneval_plus,mbpp_plus,lcb_code_gen" \
+          --regime stochastic \
+          --suite-caps "lcb_code_gen=${OPT1B_LCB_CAP}" \
+          --stochastic-reps "${OPT1B_STOCH_REPS}" \
+          --output-dir "${STOCH_DIR}" \
+          --manage-server \
+          "$@"
+        _check_vram_teardown_runc "run_c_stoch_k${BEST_K_STOCH}"
+      fi
+    fi
+
+    for conc in 16 32; do
+      BATCH_DIR="${OPT1B_ROOT}/batched/run_c_lilicorr_k${BEST_K_FIXED}_c${conc}"
+      if [[ -f "${BATCH_DIR}/summary.json" ]]; then
+        echo "--- [Option 1B Run C batched c=${conc}] already has summary.json; skipping ---"
+      else
+        echo "--- [Option 1B Run C batched c=${conc}] HE+ 164, T=0.0 + T=1.0, k=${BEST_K_FIXED} ---"
+        python3 src/benchmark_vllm.py \
+          --drive-root "${EXP_ROOT}" \
+          --arm run_c_lilicorr \
+          --draft-model "${G1_79K_EXPORT}" \
+          --k "${BEST_K_FIXED}" \
+          --concurrency "${conc}" \
+          --reasoning-effort "${REASONING_EFFORT}" \
+          --max-tokens 12288 \
+          --max-model-len 16384 \
+          --max-num-batched-tokens 2048 \
+          --gpu-memory-utilization 0.90 \
+          --cudagraph-mode "${CUDAGRAPH_MODE}" \
+          --suites "humaneval_plus" \
+          --regime both \
+          --stochastic-reps 1 \
+          --output-dir "${BATCH_DIR}" \
+          --manage-server \
+          "$@"
+        _check_vram_teardown_runc "run_c_k${BEST_K_FIXED}_c${conc}"
+      fi
+    done
+
+    echo "--- [Option 1B Run C] Verifying token_accounting_ok <= 2% across all Run C summaries ---"
+    python3 - "${OPT1B_ROOT}" "${BEST_K_FIXED}" "${BEST_K_GREEDY}" "${BEST_K_STOCH}" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+kf, kg, ks = sys.argv[2], sys.argv[3], sys.argv[4]
+rels = [
+    f"run_c_lilicorr_k{kf}",
+    f"batched/run_c_lilicorr_k{kf}_c16",
+    f"batched/run_c_lilicorr_k{kf}_c32",
+]
+if kg != kf:
+    rels.append(f"run_c_lilicorr_greedy_k{kg}")
+if ks != kf:
+    rels.append(f"run_c_lilicorr_stochastic_k{ks}")
+failed = []
+for rel in rels:
+    p = root / rel / "summary.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    for sk, sv in d.get("suites", {}).items():
+        ok = bool(sv.get("token_accounting_ok", False))
+        err = sv.get("token_accounting_rel_err")
+        print(f"  [acct] {rel}/{sk}: ok={ok} rel_err={err} tau={sv['spec_decode']['tau']:.4f}")
+        if not ok:
+            failed.append((rel, sk, err))
+if failed:
+    raise SystemExit(f"ERROR: token_accounting_ok FAILED on {failed}")
+PY
+
+    echo "--- [Option 1B Run C] Sanitizing & running official EvalPlus grading (Base + Plus) ---"
+    EVAL_DIRS=("${FIXED_DIR}")
+    if [[ "${BEST_K_GREEDY}" != "${BEST_K_FIXED}" ]]; then
+      EVAL_DIRS+=("${OPT1B_ROOT}/run_c_lilicorr_greedy_k${BEST_K_GREEDY}")
+    fi
+    for ARM_DIR in "${EVAL_DIRS[@]}"; do
+      for ds_pair in "humaneval_plus:humaneval" "mbpp_plus:mbpp"; do
+        suite_name="${ds_pair%%:*}"
+        ep_ds="${ds_pair##*:}"
+        raw_samples="${ARM_DIR}/${suite_name}_greedy_samples.jsonl"
+        san_samples="${ARM_DIR}/${suite_name}_greedy_samples-sanitized.jsonl"
+        eval_json="${ARM_DIR}/${suite_name}_greedy_samples-sanitized_eval_results.json"
+        if [[ -f "${raw_samples}" ]]; then
+          if [[ ! -f "${san_samples}" ]]; then
+            evalplus.sanitize --samples "${raw_samples}" || true
+          fi
+          if [[ -f "${san_samples}" && ! -f "${eval_json}" ]]; then
+            evalplus.evaluate --dataset "${ep_ds}" --samples "${san_samples}" --parallel 16 || true
+          elif [[ ! -f "${san_samples}" && ! -f "${ARM_DIR}/${suite_name}_greedy_samples_eval_results.json" ]]; then
+            evalplus.evaluate --dataset "${ep_ds}" --samples "${raw_samples}" --parallel 16 || true
+          fi
+        fi
+      done
+    done
+
+    if [[ -f "${OPT1B_ROOT}/run_a_ar/summary.json" && -f "${OPT1B_ROOT}/run_b_dspark/summary.json" ]]; then
+      echo "--- [Option 1B Run C] Running compare_runs.py across A / B / C (fixed k=${BEST_K_FIXED}) ---"
+      python3 src/compare_runs.py \
+        --drive-root "${EXP_ROOT}" \
+        --run-a "${OPT1B_ROOT}/run_a_ar" \
+        --run-b "${OPT1B_ROOT}/run_b_dspark" \
+        --run-c "${FIXED_DIR}" \
+        --output-md "${OPT1B_ROOT}/comparison_report_fixed_k${BEST_K_FIXED}.md" || true
+    fi
+    echo "=== Option 1B Run C COMPLETE -> ${OPT1B_ROOT} (fixed=${BEST_K_FIXED}, greedy=${BEST_K_GREEDY}, stoch=${BEST_K_STOCH}) ==="
+    ;;
+
   g1-gate40-dryrun)
     echo "=== Option G1 Pre-Flight: PyTorch Tests + Gate G4.0 Bit-Exact Parity + G4.2 10-Step Dry-Run + vLLM k=15 Smoke ==="
     python3 patches/apply_vllm_lilicorr_patch.py --apply
