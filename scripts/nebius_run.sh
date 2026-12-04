@@ -1275,6 +1275,118 @@ PY
     echo "=== Option 1B Run C COMPLETE -> ${OPT1B_ROOT} (fixed=${BEST_K_FIXED}, greedy=${BEST_K_GREEDY}, stoch=${BEST_K_STOCH}) ==="
     ;;
 
+  long-context-probe)
+    G1_79K_EXPORT="${G1_79K_EXPORT:-${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export}"
+    LC_ROOT="${LC_ROOT:-${EXP_ROOT}/benchmarks/long_context_256k_b200}"
+    LC_MAX_TOKENS="${LC_MAX_TOKENS:-4096}"
+    LC_MAX_MODEL_LEN="${LC_MAX_MODEL_LEN:-262144}"
+    LC_MAX_BATCHED_TOKS="${LC_MAX_BATCHED_TOKS:-8192}"
+    export LILICORR_FAST_SERVING=1
+    mkdir -p "${LC_ROOT}"
+
+    if [[ ! -f "${EXP_ROOT}/data/long_context_256k.jsonl" ]]; then
+      echo "ERROR: Missing ${EXP_ROOT}/data/long_context_256k.jsonl" >&2
+      exit 1
+    fi
+    if [[ ! -f "${G1_79K_EXPORT}/model.safetensors" ]]; then
+      echo "ERROR: Missing 79K export at ${G1_79K_EXPORT}" >&2
+      exit 1
+    fi
+
+    # Ensure draft config max_position_embeddings >= LC_MAX_MODEL_LEN in a local staging symlink dir (never mutates source export)
+    LC_DRAFT_STAGE="${LILICORR_LOCAL_WORK}/lc_draft_export_256k"
+    rm -rf "${LC_DRAFT_STAGE}"
+    mkdir -p "${LC_DRAFT_STAGE}"
+    ln -sf "$(realpath "${G1_79K_EXPORT}/model.safetensors")" "${LC_DRAFT_STAGE}/model.safetensors"
+    python3 - "${G1_79K_EXPORT}/config.json" "${LC_DRAFT_STAGE}/config.json" "${LC_MAX_MODEL_LEN}" <<'PY'
+import json, sys
+cfg = json.loads(open(sys.argv[1], encoding="utf-8").read())
+target_len = max(int(sys.argv[3]), 1048576)
+if int(cfg.get("max_position_embeddings", 0)) < target_len:
+    cfg["max_position_embeddings"] = target_len
+open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(cfg, indent=2))
+print(f"[long-context-probe] Staged draft config with max_position_embeddings={cfg['max_position_embeddings']}")
+PY
+
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    _check_vram_teardown_lc() {
+      local label="$1"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        local vram_mib
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${label} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${label} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    }
+
+    echo "=== Long-Context 256K Probe (32K/64K/128K/230K, max_model_len=${LC_MAX_MODEL_LEN}, max_tokens=${LC_MAX_TOKENS}) -> ${LC_ROOT} ==="
+
+    # Run B (DSpark k=7), Run C (k=11 T=0/1), Run C (k=7 T=1), Run A (AR T=0/1)
+    LC_SPECS=(
+      "run_b_dspark:7:both:run_b_dspark"
+      "run_c_lilicorr:11:both:run_c_lilicorr_k11"
+      "run_c_lilicorr:7:stochastic:run_c_lilicorr_stoch_k7"
+      "run_a_ar:7:both:run_a_ar"
+    )
+    for spec in "${LC_SPECS[@]}"; do
+      IFS=':' read -r arm kval reg outname <<< "${spec}"
+      OUT_DIR="${LC_ROOT}/${outname}"
+      if [[ -f "${OUT_DIR}/summary.json" ]]; then
+        echo "--- [LC-256K] ${outname} already has summary.json; skipping ---"
+        continue
+      fi
+      echo "--- [LC-256K] Running ${outname} (arm=${arm}, k=${kval}, regime=${reg}) ---"
+      EXTRA_ARGS=()
+      if [[ "${arm}" == "run_c_lilicorr" ]]; then
+        EXTRA_ARGS=(--draft-model "${LC_DRAFT_STAGE}")
+      fi
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm "${arm}" \
+        --k "${kval}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens "${LC_MAX_TOKENS}" \
+        --max-model-len "${LC_MAX_MODEL_LEN}" \
+        --max-num-batched-tokens "${LC_MAX_BATCHED_TOKS}" \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "long_context_256k" \
+        --regime "${reg}" \
+        --stochastic-reps 1 \
+        --warmup-prompts 4 \
+        --output-dir "${OUT_DIR}" \
+        --manage-server \
+        "${EXTRA_ARGS[@]}" \
+        "$@"
+      _check_vram_teardown_lc "${outname}"
+    done
+
+    echo "--- [LC-256K] Verifying token_accounting_ok <= 2% across speculative arms ---"
+    python3 - "${LC_ROOT}" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+failed = []
+for rel in ("run_b_dspark", "run_c_lilicorr_k11", "run_c_lilicorr_stoch_k7"):
+    d = json.loads((root / rel / "summary.json").read_text(encoding="utf-8"))
+    for sk, sv in d.get("suites", {}).items():
+        ok = bool(sv.get("token_accounting_ok", False))
+        err = sv.get("token_accounting_rel_err")
+        print(f"  [lc-acct] {rel}/{sk}: ok={ok} rel_err={err} tau={sv['spec_decode']['tau']:.4f} tps={sv['performance']['decode_tps_agg']:.1f}")
+        if not ok:
+            failed.append((rel, sk, err))
+if failed:
+    raise SystemExit(f"ERROR: Long-context token_accounting_ok FAILED on {failed}")
+PY
+    echo "=== Long-Context 256K Probe COMPLETE -> ${LC_ROOT} ==="
+    ;;
+
   g1-gate40-dryrun)
     echo "=== Option G1 Pre-Flight: PyTorch Tests + Gate G4.0 Bit-Exact Parity + G4.2 10-Step Dry-Run + vLLM k=15 Smoke ==="
     python3 patches/apply_vllm_lilicorr_patch.py --apply

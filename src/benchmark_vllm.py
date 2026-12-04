@@ -585,7 +585,7 @@ def load_suite_tasks(
                         ],
                     }
                 )
-    elif suite in ("lcb_code_gen", "lcb_self_repair", "ood_control", "causal_split"):
+    elif suite in ("lcb_code_gen", "lcb_self_repair", "ood_control", "causal_split", "long_context_256k"):
         custom_file = drive_root / "data" / f"{suite}.jsonl"
         if custom_file.exists():
             with open(custom_file, "r", encoding="utf-8") as f:
@@ -599,6 +599,7 @@ def load_suite_tasks(
                             "suite": suite,
                             "task_id": tid,
                             "conversation_id": tid,
+                            "bucket": rec.get("bucket"),
                             "messages": rec.get("messages", [{"role": "user", "content": rec.get("prompt", "")}]),
                         }
                     )
@@ -1048,6 +1049,7 @@ async def run_benchmark_async(args: argparse.Namespace) -> int:
                                 "temperature": temp,
                                 "suite": suite,
                                 "task_id": task["task_id"],
+                                "bucket": task.get("bucket"),
                                 "conversation_id": task.get("conversation_id", task["task_id"]),
                                 "turn_idx": t_idx,
                                 "replicate": rep,
