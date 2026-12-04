@@ -1588,6 +1588,142 @@ def freeze_backbone_parameters(drafter: nn.Module) -> tuple[int, int]:
     return frozen, trainable
 
 
+def parse_layer_index_list(spec: str | Sequence[int] | None) -> list[int]:
+    """Parse comma/whitespace-separated non-negative layer indices (e.g. `'1'` or `'0,2'`)."""
+    if spec is None:
+        return []
+    if not isinstance(spec, str):
+        indices = sorted({int(x) for x in spec})
+        if any(i < 0 for i in indices):
+            raise ValueError(f"Layer indices must be non-negative, got {indices}")
+        return indices
+    cleaned = spec.replace(",", " ").strip()
+    if not cleaned:
+        return []
+    indices_set: set[int] = set()
+    for tok in cleaned.split():
+        val = int(tok)
+        if val < 0:
+            raise ValueError(f"Layer index must be non-negative, got {val}")
+        indices_set.add(val)
+    return sorted(indices_set)
+
+
+def freeze_layer_parameters(drafter: nn.Module, layer_indices: Sequence[int]) -> tuple[int, int]:
+    """Freeze all parameters inside specified backbone layers (`layers.<idx>.*`).
+
+    Must be called before `build_optimizer_param_groups` so frozen layer parameters are
+    excluded from optimizer state and receive zero gradient/weight-decay updates.
+    Returns `(newly_or_already_frozen_in_layers, total_trainable_params)`.
+    """
+    indices = parse_layer_index_list(layer_indices)
+    if not indices:
+        raw = unwrap_module(drafter)
+        return 0, sum(p.numel() for p in raw.parameters() if p.requires_grad)
+
+    raw = unwrap_module(drafter)
+    layers_mod = getattr(raw, "layers", None)
+    if layers_mod is None:
+        raise ValueError(f"Cannot freeze layers on {type(raw).__name__}: module has no `.layers` attribute.")
+    num_layers = len(layers_mod)
+    for idx in indices:
+        if idx < 0 or idx >= num_layers:
+            raise ValueError(f"--freeze-layers index {idx} out of range for num_layers={num_layers}.")
+
+    prefixes = tuple(f"layers.{idx}." for idx in indices)
+    frozen_in_layers = 0
+    trainable = 0
+    for name, param in raw.named_parameters():
+        if any(name.startswith(p) for p in prefixes):
+            param.requires_grad = False
+            frozen_in_layers += param.numel()
+        elif param.requires_grad:
+            trainable += param.numel()
+    if frozen_in_layers == 0:
+        raise RuntimeError(f"freeze_layer_parameters({indices}) matched 0 parameters on {type(raw).__name__}.")
+    LOGGER.info(
+        "Layer freeze active (--freeze-layers %s): frozen=%.2fM params in layers %s, remaining trainable=%.2fM params.",
+        ",".join(str(i) for i in indices),
+        frozen_in_layers / 1e6,
+        indices,
+        trainable / 1e6,
+    )
+    return frozen_in_layers, trainable
+
+
+def restore_dspark_layers_from_mtp(
+    drafter: nn.Module,
+    mtp_path: str | Path,
+    layer_indices: Sequence[int],
+    device: torch.device | str = "cpu",
+    hf_home: Path | None = None,
+) -> tuple[Path, int]:
+    """Restore specified `layers.<idx>.*` weights from bundled `mtp.safetensors` after `--init-from`.
+
+    Verifies 100% parameter coverage for every requested layer (zero missing/unexpected keys)
+    and casts cleanly into the drafter's master dtype (FP32) so BF16 export matches
+    `mtp.safetensors` bit-for-bit.
+    """
+    from safetensors.torch import load_file
+
+    indices = parse_layer_index_list(layer_indices)
+    if not indices:
+        raise ValueError("restore_dspark_layers_from_mtp requires at least one layer index.")
+
+    raw = unwrap_module(drafter)
+    if not isinstance(raw, DSpark3LLiLiCorrModule):
+        raise ValueError(
+            f"--restore-layers-from-dspark requires backbone_type='dspark_3l', got {type(raw).__name__}"
+        )
+    num_layers = len(raw.layers)
+    for idx in indices:
+        if idx < 0 or idx >= num_layers:
+            raise ValueError(
+                f"--restore-layers-from-dspark index {idx} out of range for num_layers={num_layers}."
+            )
+
+    resolved = resolve_dspark_mtp_path(mtp_path, hf_home=hf_home)
+    mtp_state = load_file(str(resolved), device=str(device))
+    prefixes = tuple(f"layers.{idx}." for idx in indices)
+    filtered: dict[str, torch.Tensor] = {}
+    for k, v in mtp_state.items():
+        if any(k.startswith(p) for p in prefixes):
+            filtered[k] = v
+
+    expected_keys = sorted(
+        name for name, _ in raw.named_parameters() if any(name.startswith(p) for p in prefixes)
+    )
+    missing = sorted(set(expected_keys) - set(filtered.keys()))
+    unexpected = sorted(set(filtered.keys()) - set(expected_keys))
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Layer restore key mismatch for layers {indices} from {resolved}: "
+            f"missing={missing}, unexpected={unexpected}"
+        )
+
+    param_map = dict(raw.named_parameters())
+    restored_numel = 0
+    with torch.no_grad():
+        for k in expected_keys:
+            p = param_map[k]
+            src = filtered[k]
+            if src.shape != p.shape:
+                raise RuntimeError(
+                    f"Shape mismatch restoring {k} from {resolved}: mtp={tuple(src.shape)} vs model={tuple(p.shape)}"
+                )
+            p.copy_(src.to(device=p.device, dtype=p.dtype))
+            restored_numel += p.numel()
+
+    LOGGER.info(
+        "Restored DSpark-3L layers %s from %s (%d tensors, %.2fM params; bit-for-bit BF16 match).",
+        indices,
+        resolved,
+        len(expected_keys),
+        restored_numel / 1e6,
+    )
+    return resolved, len(expected_keys)
+
+
 def skip_resumed_batches(batch_iter: Any, skip_batches: int):
     """Yield batches from `batch_iter` after skipping the first `skip_batches` already-processed batches."""
     skipped = 0
@@ -2415,6 +2551,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Phase 1 warmup: freeze all non-lilicorr.* backbone parameters and train ONLY LiLiCorrHead.",
     )
+    parser.add_argument(
+        "--freeze-layers",
+        type=str,
+        default="",
+        help="Comma-separated backbone layer indices to freeze (e.g. '1' to freeze global Layer 1 in DSpark-3L).",
+    )
+    parser.add_argument(
+        "--restore-layers-from-dspark",
+        type=str,
+        default="",
+        help="Comma-separated DSpark-3L layer indices to restore from mtp.safetensors after --init-from (e.g. '1').",
+    )
+    parser.add_argument(
+        "--restore-dspark-mtp",
+        type=str,
+        default="auto",
+        help="Path to bundled mtp.safetensors for --restore-layers-from-dspark (default: 'auto').",
+    )
     parser.add_argument("--backbone-lr", type=float, default=None, help="Optional override for YAML optimizer.lr")
     parser.add_argument("--lilicorr-lr", type=float, default=None, help="Optional override for YAML optimizer.lilicorr_lr")
     parser.add_argument(
@@ -2562,8 +2716,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run_steps > 0:
         total_opt_steps = min(total_opt_steps, args.dry_run_steps)
 
+    freeze_layer_ids = parse_layer_index_list(args.freeze_layers)
+    restore_layer_ids = parse_layer_index_list(args.restore_layers_from_dspark)
+
     if args.freeze_backbone:
         freeze_backbone_parameters(drafter)
+    if freeze_layer_ids:
+        freeze_layer_parameters(drafter, freeze_layer_ids)
 
     # Split AdamW parameter groups (exact arXiv:2608.20530 recipe or CLI overrides):
     opt_cfg = cfg.get("optimizer", {})
@@ -2655,6 +2814,14 @@ def main(argv: list[str] | None = None) -> int:
             load_dspark_mtp_weights(
                 drafter,
                 args.init_dspark_mtp,
+                device=device,
+                hf_home=args.drive_root / "hf_cache",
+            )
+        if restore_layer_ids:
+            restore_dspark_layers_from_mtp(
+                drafter,
+                args.restore_dspark_mtp,
+                restore_layer_ids,
                 device=device,
                 hf_home=args.drive_root / "hf_cache",
             )

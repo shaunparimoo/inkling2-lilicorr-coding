@@ -1937,6 +1937,207 @@ PY
     echo "=== Option G1-79K Full Evaluation COMPLETE -> ${G1_79K_BENCH} (fixed=${BEST_K_FIXED}, greedy=${BEST_K_GREEDY}, stoch=${BEST_K_STOCH}) ==="
     ;;
 
+  l1fix-train)
+    # Tier 1 Surgical Layer-1 Repair: restore layers.1.* from bundled mtp.safetensors, freeze layers.1.*,
+    # re-align layers.0/2 (lr=4e-5) + LiLiCorrHead (lr=1.2e-4) for 350 steps into isolated checkpoints_g1_79k_l1fix.
+    L1FIX_INIT_FROM="${L1FIX_INIT_FROM:-${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export}"
+    L1FIX_SUBDIR="${L1FIX_SUBDIR:-checkpoints_g1_79k_l1fix}"
+    L1FIX_EXPORT="${EXP_ROOT}/${L1FIX_SUBDIR}/final_lilicorr_dspark3l_b16_export"
+    if [[ ! -f "${L1FIX_INIT_FROM}/model.safetensors" ]]; then
+      echo "ERROR: Missing 79K init-from export at ${L1FIX_INIT_FROM}" >&2
+      exit 1
+    fi
+    echo "=== Tier 1 Surgical Layer-1 Repair (350 steps, restore+freeze layers.1, backbone_lr=4e-5, lilicorr_lr=1.2e-4) -> ${L1FIX_EXPORT} ==="
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --ckpt-subdir "${L1FIX_SUBDIR}" \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 4096 \
+      --init-from "${L1FIX_INIT_FROM}" \
+      --restore-layers-from-dspark 1 \
+      --freeze-layers 1 \
+      --backbone-lr 4e-5 \
+      --lilicorr-lr 1.2e-4 \
+      --max-prompts 100000 \
+      --epochs 1 \
+      --max-steps 350 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 8192 \
+      --ckpt-every 50 \
+      --resume \
+      "$@"
+
+    echo "--- [L1-Fix] Verifying SHA256SUMS + bit-for-bit layers.1.* match against bundled mtp.safetensors ---"
+    (cd "${L1FIX_EXPORT}" && sha256sum -c SHA256SUMS)
+    PYTHONPATH=. python3 - "${L1FIX_EXPORT}/model.safetensors" "${EXP_ROOT}/hf_cache" <<'PY'
+import sys
+from pathlib import Path
+import torch
+from safetensors.torch import load_file
+from src.train_lilicorr import resolve_dspark_mtp_path
+
+exp_path = Path(sys.argv[1])
+hf_home = Path(sys.argv[2])
+mtp_path = resolve_dspark_mtp_path("auto", hf_home=hf_home)
+exp_sd = load_file(str(exp_path), device="cpu")
+mtp_sd = load_file(str(mtp_path), device="cpu")
+l1_keys = sorted(k for k in mtp_sd if k.startswith("layers.1."))
+assert l1_keys, "No layers.1.* keys found in mtp.safetensors"
+for k in l1_keys:
+    assert k in exp_sd, f"Missing {k} in export"
+    assert torch.equal(exp_sd[k], mtp_sd[k]), f"Bit-for-bit mismatch on frozen {k}!"
+print(f"[L1-Fix VERIFIED] All {len(l1_keys)} layers.1.* tensors match {mtp_path.name} bit-for-bit (BF16)!")
+PY
+
+    echo "--- [L1-Fix] Gate G5.1 Offline Verify (30 prompts, k in {7, 11, 15}) ---"
+    python3 src/offline_verify.py \
+      --drive-root "${EXP_ROOT}" \
+      --drafter-dir "${L1FIX_EXPORT}" \
+      --num-prompts 30 \
+      --k-values 7,11,15 \
+      --output-json "${EXP_ROOT}/audits/l1fix_g51_offline_verify.json"
+    echo "=== Tier 1 Surgical Layer-1 Repair Training + G5.1 COMPLETE -> ${L1FIX_EXPORT} ==="
+    ;;
+
+  l1fix-eval)
+    # Run C-only dual evaluation: Check 1 (256K long-context probe) + Check 2 (16K regression spot-check)
+    L1FIX_SUBDIR="${L1FIX_SUBDIR:-checkpoints_g1_79k_l1fix}"
+    L1FIX_EXPORT="${L1FIX_EXPORT:-${EXP_ROOT}/${L1FIX_SUBDIR}/final_lilicorr_dspark3l_b16_export}"
+    L1FIX_BENCH="${L1FIX_BENCH:-${EXP_ROOT}/benchmarks/l1fix_diagnostic}"
+    export LILICORR_FAST_SERVING=1
+    mkdir -p "${L1FIX_BENCH}"
+
+    if [[ ! -f "${L1FIX_EXPORT}/model.safetensors" ]]; then
+      echo "ERROR: Missing Layer-1-fixed export at ${L1FIX_EXPORT}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${EXP_ROOT}/data/long_context_256k.jsonl" ]]; then
+      echo "ERROR: Missing ${EXP_ROOT}/data/long_context_256k.jsonl" >&2
+      exit 1
+    fi
+
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    _check_vram_teardown_l1() {
+      local label="$1"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        local vram_mib
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${label} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${label} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    }
+
+    # Check 1: 256K Long-Context Probe (Run C only: k=11 T=0+1, k=7 T=1)
+    echo "=== [L1-Fix Check 1/2] 256K Long-Context Probe (Run C only, max_model_len=262144, max_tokens=4096) ==="
+    for spec in "11:both:lc256k_k11" "7:stochastic:lc256k_stoch_k7"; do
+      IFS=':' read -r kval reg outname <<< "${spec}"
+      OUT_DIR="${L1FIX_BENCH}/${outname}"
+      if [[ -f "${OUT_DIR}/summary.json" ]]; then
+        echo "--- [L1-Fix] ${outname} already has summary.json; skipping ---"
+        continue
+      fi
+      echo "--- [L1-Fix] Running ${outname} (k=${kval}, regime=${reg}) ---"
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${L1FIX_EXPORT}" \
+        --k "${kval}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 4096 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "long_context_256k" \
+        --regime "${reg}" \
+        --stochastic-reps 1 \
+        --warmup-prompts 4 \
+        --output-dir "${OUT_DIR}" \
+        --manage-server
+      _check_vram_teardown_l1 "${outname}"
+    done
+
+    # Check 2: 16K Regression Spot-Check (Run C only: k=11 T=0+1 on HE+/MBPP+[:100]/GSM8K[:50], k=7 T=1 on HE+/MBPP+[:100])
+    echo "=== [L1-Fix Check 2/2] 16K Regression Spot-Check (HE+, MBPP+[:100], GSM8K[:50], max_model_len=16384) ==="
+    if [[ ! -f "${L1FIX_BENCH}/spot16k_k11/summary.json" ]]; then
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${L1FIX_EXPORT}" \
+        --k 11 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus,ood_control" \
+        --regime both \
+        --suite-caps "mbpp_plus=100,ood_control=50" \
+        --stochastic-reps 1 \
+        --output-dir "${L1FIX_BENCH}/spot16k_k11" \
+        --manage-server
+      _check_vram_teardown_l1 "spot16k_k11"
+    fi
+    if [[ ! -f "${L1FIX_BENCH}/spot16k_stoch_k7/summary.json" ]]; then
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${L1FIX_EXPORT}" \
+        --k 7 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus" \
+        --regime stochastic \
+        --suite-caps "mbpp_plus=100" \
+        --stochastic-reps 1 \
+        --output-dir "${L1FIX_BENCH}/spot16k_stoch_k7" \
+        --manage-server
+      _check_vram_teardown_l1 "spot16k_stoch_k7"
+    fi
+
+    echo "--- [L1-Fix] Verifying token_accounting_ok <= 2% across all 4 Run C summaries ---"
+    python3 - "${L1FIX_BENCH}" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for name in ("lc256k_k11", "lc256k_stoch_k7", "spot16k_k11", "spot16k_stoch_k7"):
+    s = json.loads((root / name / "summary.json").read_text(encoding="utf-8"))
+    for sk, sv in s.get("suites", {}).items():
+        ok = sv.get("token_accounting_ok", True)
+        err = sv.get("token_accounting_rel_err", 0.0)
+        print(f"  {name}/{sk}: acct_ok={ok} rel_err={err}")
+        if not ok:
+            raise SystemExit(f"Token accounting gate FAILED on {name}/{sk} (rel_err={err})")
+print("[L1-Fix] All token accounting gates PASSED (<= 2%)!")
+PY
+    echo "=== Tier 1 Surgical Layer-1 Repair Dual Evaluation COMPLETE -> ${L1FIX_BENCH} ==="
+    ;;
+
+  l1fix-all)
+    DONE_FLAG="" "$0" l1fix-train "$@"
+    DONE_FLAG="" "$0" l1fix-eval
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \
