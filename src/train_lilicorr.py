@@ -754,6 +754,137 @@ class LengthBucketBatchSampler:
         yield from batches
 
 
+class MixedTraceDataset(Dataset):
+    """Combines primary short traces + extra long-context traces with disjoint index partitions."""
+
+    def __init__(self, primary: ParquetTraceDataset, extra: ParquetTraceDataset) -> None:
+        self.primary = primary
+        self.extra = extra
+        self.primary_count = len(primary)
+        self.extra_count = len(extra)
+        self.primary_indices = list(range(self.primary_count))
+        self.extra_indices = list(range(self.primary_count, self.primary_count + self.extra_count))
+
+    def __len__(self) -> int:
+        return self.primary_count + self.extra_count
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        if idx < self.primary_count:
+            item = dict(self.primary[idx])
+            item["sample_idx"] = idx
+            return item
+        item = dict(self.extra[idx - self.primary_count])
+        item["sample_idx"] = idx
+        return item
+
+    def sample_lengths(self, max_seq_len: int = 32768) -> list[int]:
+        return self.primary.sample_lengths(max_seq_len=max_seq_len) + self.extra.sample_lengths(
+            max_seq_len=max_seq_len
+        )
+
+
+class LengthAwareMixedBatchSampler:
+    """Length-aware mixed short+long replay sampler with exact `global_batch_size` steps.
+
+    Guarantees on every optimizer step:
+      1. Exact `global_batch_size` samples per step (e.g. 64 = 16 extra + 48 primary at ratio=0.25).
+      2. Every sample with `length > long_seq_threshold` (default 8192) is emitted as a singleton
+         `B=1` micro-batch — never mixed with short samples and never padded to 32K.
+      3. Samples with `length <= long_seq_threshold` are length-sorted within the step group and
+         packed into `B=short_batch_size` (e.g. `B=2`) micro-batches.
+    """
+
+    def __init__(
+        self,
+        lengths: list[int],
+        primary_indices: Sequence[int],
+        extra_indices: Sequence[int],
+        *,
+        short_batch_size: int = 2,
+        global_batch_size: int = 64,
+        extra_ratio: float = 0.25,
+        long_seq_threshold: int = 8192,
+        seed: int = 42,
+    ) -> None:
+        if short_batch_size <= 0 or global_batch_size <= 0:
+            raise ValueError(f"short_batch_size ({short_batch_size}) and global_batch_size ({global_batch_size}) must be > 0")
+        if not (0.0 <= extra_ratio <= 1.0):
+            raise ValueError(f"extra_ratio must be in [0.0, 1.0], got {extra_ratio}")
+        if extra_ratio > 0.0 and len(extra_indices) == 0:
+            raise ValueError("extra_ratio > 0 requires non-empty extra_indices")
+        if extra_ratio < 1.0 and len(primary_indices) == 0:
+            raise ValueError("extra_ratio < 1 requires non-empty primary_indices")
+
+        self.lengths = list(lengths)
+        self.primary_indices = list(primary_indices)
+        self.extra_indices = list(extra_indices)
+        self.short_batch_size = int(short_batch_size)
+        self.global_batch_size = int(global_batch_size)
+        self.extra_ratio = float(extra_ratio)
+        self.long_seq_threshold = int(long_seq_threshold)
+        self.seed = int(seed)
+        self._epoch = 0
+
+        self.n_extra_per_step = int(round(self.global_batch_size * self.extra_ratio))
+        if self.extra_ratio > 0.0 and self.n_extra_per_step == 0:
+            self.n_extra_per_step = 1
+        self.n_primary_per_step = self.global_batch_size - self.n_extra_per_step
+
+        if self.n_primary_per_step > 0:
+            self.num_steps_per_epoch = max(1, len(self.primary_indices) // self.n_primary_per_step)
+        else:
+            self.num_steps_per_epoch = max(1, len(self.extra_indices) // self.n_extra_per_step)
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def _build_batches(self) -> list[list[int]]:
+        rng = random.Random(self.seed + self._epoch * 10007)
+        prim_order = list(self.primary_indices)
+        rng.shuffle(prim_order)
+
+        # Cyclic reshuffled stream for extra (long-context) traces so every long trace is sampled uniformly
+        extra_stream: list[int] = []
+        extra_pass = 0
+        total_extra_needed = self.num_steps_per_epoch * self.n_extra_per_step
+        while len(extra_stream) < total_extra_needed and self.extra_indices:
+            chunk = list(self.extra_indices)
+            random.Random(self.seed + self._epoch * 10007 + 997 * extra_pass + 17).shuffle(chunk)
+            extra_stream.extend(chunk)
+            extra_pass += 1
+
+        all_batches: list[list[int]] = []
+        p_cursor = 0
+        e_cursor = 0
+        for _ in range(self.num_steps_per_epoch):
+            step_ids: list[int] = []
+            if self.n_primary_per_step > 0:
+                if p_cursor + self.n_primary_per_step > len(prim_order):
+                    break
+                step_ids.extend(prim_order[p_cursor : p_cursor + self.n_primary_per_step])
+                p_cursor += self.n_primary_per_step
+            if self.n_extra_per_step > 0:
+                step_ids.extend(extra_stream[e_cursor : e_cursor + self.n_extra_per_step])
+                e_cursor += self.n_extra_per_step
+
+            short_ids = [i for i in step_ids if self.lengths[i] <= self.long_seq_threshold]
+            long_ids = [i for i in step_ids if self.lengths[i] > self.long_seq_threshold]
+            short_ids.sort(key=lambda i: self.lengths[i], reverse=True)
+
+            step_batches: list[list[int]] = [[i] for i in long_ids]
+            for s_off in range(0, len(short_ids), self.short_batch_size):
+                step_batches.append(short_ids[s_off : s_off + self.short_batch_size])
+            rng.shuffle(step_batches)
+            all_batches.extend(step_batches)
+        return all_batches
+
+    def __len__(self) -> int:
+        return len(self._build_batches())
+
+    def __iter__(self):
+        yield from self._build_batches()
+
+
 def unwrap_module(module: nn.Module) -> nn.Module:
     """Unwrap ``torch.compile`` (``_orig_mod``) wrappers before saving clean state_dicts."""
     return getattr(module, "_orig_mod", module)
@@ -1411,20 +1542,25 @@ def build_optimizer_param_groups(
     backbone_weight_decay: float = 0.0,
     lilicorr_lr: float = 1.5e-4,
     lilicorr_weight_decay: float = 0.01,
+    layer1_lr: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Build split AdamW parameter groups per arXiv:2608.20530.
+    """Build split AdamW parameter groups per arXiv:2608.20530 (plus optional differential `--layer1-lr`).
 
-    - DFlash backbone params: `lr=6e-4, weight_decay=0.0`
-    - LiLiCorr scoring head (`lilicorr.*` params): `lr=1.5e-4, weight_decay=0.01`
+    - DFlash/DSpark backbone params (`layers.0/2.*`, norms, embeddings): `lr=backbone_lr`
+    - Optional Layer 1 global attention (`layers.1.*`) when `layer1_lr is not None`: `lr=layer1_lr`
+    - LiLiCorr scoring head (`lilicorr.*` params): `lr=lilicorr_lr, weight_decay=0.01`
     """
     raw = unwrap_module(drafter)
     backbone_params: list[nn.Parameter] = []
+    layer1_params: list[nn.Parameter] = []
     lilicorr_params: list[nn.Parameter] = []
     for name, param in raw.named_parameters():
         if not param.requires_grad:
             continue
         if name.startswith("lilicorr.") or ".lilicorr." in name:
             lilicorr_params.append(param)
+        elif layer1_lr is not None and name.startswith("layers.1."):
+            layer1_params.append(param)
         else:
             backbone_params.append(param)
 
@@ -1435,6 +1571,15 @@ def build_optimizer_param_groups(
                 "name": "dflash_backbone",
                 "params": backbone_params,
                 "lr": float(backbone_lr),
+                "weight_decay": float(backbone_weight_decay),
+            }
+        )
+    if layer1_params:
+        groups.append(
+            {
+                "name": "dflash_layer1",
+                "params": layer1_params,
+                "lr": float(layer1_lr),
                 "weight_decay": float(backbone_weight_decay),
             }
         )
@@ -2570,7 +2715,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to bundled mtp.safetensors for --restore-layers-from-dspark (default: 'auto').",
     )
     parser.add_argument("--backbone-lr", type=float, default=None, help="Optional override for YAML optimizer.lr")
+    parser.add_argument(
+        "--layer1-lr",
+        type=float,
+        default=None,
+        help="Optional differential LR for global Layer 1 (`layers.1.*`), keeping layers 0/2 at --backbone-lr.",
+    )
     parser.add_argument("--lilicorr-lr", type=float, default=None, help="Optional override for YAML optimizer.lilicorr_lr")
+    parser.add_argument(
+        "--extra-traces-dir",
+        type=Path,
+        default=None,
+        help="Optional second Parquet traces directory (e.g. long-context repo traces) for mixed replay.",
+    )
+    parser.add_argument(
+        "--extra-traces-ratio",
+        type=float,
+        default=0.0,
+        help="Fraction of each global batch drawn from --extra-traces-dir (e.g. 0.25 for 25/75 mixed replay).",
+    )
+    parser.add_argument(
+        "--extra-max-prompts",
+        type=int,
+        default=100000,
+        help="Max trajectories loaded from --extra-traces-dir.",
+    )
+    parser.add_argument(
+        "--long-seq-threshold",
+        type=int,
+        default=8192,
+        help="Sequence-length threshold above which length-aware batching forces B=1 micro-batches (default 8192).",
+    )
     parser.add_argument(
         "--max-steps",
         type=int,
@@ -2590,7 +2765,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _iter_inline_batches(
-    dataset: ParquetTraceDataset,
+    dataset: ParquetTraceDataset | MixedTraceDataset,
     batch_size: int,
     max_seq_len: int,
     epoch: int,
@@ -2600,6 +2775,9 @@ def _iter_inline_batches(
     window_mode: str = "prefix_tail_50_50",
     teacher_max_model_len: int = 16384,
     block_size: int = DEFAULT_BLOCK_SIZE,
+    global_batch_size: int = 64,
+    extra_ratio: float = 0.0,
+    long_seq_threshold: int = 8192,
 ):
     collate = lambda b: collate_right_padded_batch(  # noqa: E731
         b,
@@ -2611,7 +2789,34 @@ def _iter_inline_batches(
         teacher_max_model_len=teacher_max_model_len,
         block_size=block_size,
     )
-    if use_length_bucket:
+    if isinstance(dataset, MixedTraceDataset) or (max_seq_len > long_seq_threshold and batch_size > 1):
+        lengths = dataset.sample_lengths(max_seq_len=max_seq_len)
+        if isinstance(dataset, MixedTraceDataset):
+            p_idx = dataset.primary_indices
+            e_idx = dataset.extra_indices
+            ratio = float(extra_ratio)
+        else:
+            p_idx = list(range(len(dataset)))
+            e_idx = []
+            ratio = 0.0
+        sampler = LengthAwareMixedBatchSampler(
+            lengths=lengths,
+            primary_indices=p_idx,
+            extra_indices=e_idx,
+            short_batch_size=batch_size,
+            global_batch_size=global_batch_size,
+            extra_ratio=ratio,
+            long_seq_threshold=long_seq_threshold,
+            seed=seed,
+        )
+        sampler.set_epoch(epoch)
+        loader = DataLoader(
+            dataset,
+            batch_sampler=sampler,
+            num_workers=0,
+            collate_fn=collate,
+        )
+    elif use_length_bucket:
         sampler = LengthBucketBatchSampler(
             lengths=dataset.sample_lengths(max_seq_len=max_seq_len),
             batch_size=batch_size,
@@ -2694,11 +2899,38 @@ def main(argv: list[str] | None = None) -> int:
     target_model_id = str(cfg.get("target_model", {}).get("model_name_or_path", "thinkingmachines/Inkling-2-Mini"))
 
     # Load trace dataset (for vllm_inline / vllm_chunked) or locate offline chunks
-    trace_dataset: ParquetTraceDataset | None = None
+    trace_dataset: ParquetTraceDataset | MixedTraceDataset | None = None
     offline_chunks: list[Path] = []
+    target_global_batch_size = max(1, int(args.micro_batch_size) * int(args.grad_accum))
     if args.teacher_mode in ("vllm_inline", "vllm_chunked"):
-        trace_dataset = ParquetTraceDataset(traces_dir=traces_dir, max_prompts=args.max_prompts)
-        num_samples = len(trace_dataset)
+        primary_ds = ParquetTraceDataset(traces_dir=traces_dir, max_prompts=args.max_prompts)
+        if args.extra_traces_dir is not None and float(args.extra_traces_ratio) > 0.0:
+            extra_ds = ParquetTraceDataset(traces_dir=args.extra_traces_dir, max_prompts=args.extra_max_prompts)
+            trace_dataset = MixedTraceDataset(primary=primary_ds, extra=extra_ds)
+            n_extra_step = max(1, int(round(target_global_batch_size * float(args.extra_traces_ratio))))
+            n_prim_step = max(0, target_global_batch_size - n_extra_step)
+            steps_per_ep = (
+                max(1, len(primary_ds) // n_prim_step) if n_prim_step > 0 else max(1, len(extra_ds) // n_extra_step)
+            )
+            num_samples = steps_per_ep * target_global_batch_size
+            LOGGER.info(
+                "Mixed replay active: primary=%d (%s) + extra=%d (%s) | ratio=%.2f -> %d primary + %d extra = GBS %d "
+                "(B=1 for seq_len>%d, B=%d for <=%d).",
+                len(primary_ds),
+                traces_dir,
+                len(extra_ds),
+                args.extra_traces_dir,
+                float(args.extra_traces_ratio),
+                n_prim_step,
+                n_extra_step,
+                target_global_batch_size,
+                args.long_seq_threshold,
+                args.micro_batch_size,
+                args.long_seq_threshold,
+            )
+        else:
+            trace_dataset = primary_ds
+            num_samples = len(trace_dataset)
     else:
         offline_chunks = sorted(args.hidden_dir.glob("chunk_*.pt"))
         if not offline_chunks:
@@ -2709,8 +2941,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             num_samples = len(offline_chunks) * args.chunk_prompts
 
-    micro_batches_per_epoch = max(1, math.ceil(num_samples / args.micro_batch_size))
-    total_opt_steps = max(1, math.ceil(micro_batches_per_epoch / args.grad_accum) * args.epochs)
+    total_opt_steps = max(1, math.ceil(num_samples / target_global_batch_size) * args.epochs)
     if args.max_steps > 0:
         total_opt_steps = min(total_opt_steps, args.max_steps)
     if args.dry_run_steps > 0:
@@ -2724,16 +2955,22 @@ def main(argv: list[str] | None = None) -> int:
     if freeze_layer_ids:
         freeze_layer_parameters(drafter, freeze_layer_ids)
 
-    # Split AdamW parameter groups (exact arXiv:2608.20530 recipe or CLI overrides):
+    # Split AdamW parameter groups (exact arXiv:2608.20530 recipe or CLI overrides + optional --layer1-lr):
     opt_cfg = cfg.get("optimizer", {})
     backbone_lr_val = float(args.backbone_lr if args.backbone_lr is not None else opt_cfg.get("lr", 6.0e-4))
     lilicorr_lr_val = float(args.lilicorr_lr if args.lilicorr_lr is not None else opt_cfg.get("lilicorr_lr", 1.5e-4))
+    layer1_lr_val = float(args.layer1_lr) if args.layer1_lr is not None else None
     param_groups = build_optimizer_param_groups(
         drafter,
         backbone_lr=backbone_lr_val,
         backbone_weight_decay=float(opt_cfg.get("weight_decay", 0.0)),
         lilicorr_lr=lilicorr_lr_val,
         lilicorr_weight_decay=float(opt_cfg.get("lilicorr_weight_decay", 0.01)),
+        layer1_lr=layer1_lr_val,
+    )
+    LOGGER.info(
+        "Optimizer param groups: %s",
+        ", ".join(f"{g['name']}(lr={g['lr']:.2e}, params={sum(p.numel() for p in g['params'])/1e6:.2f}M)" for g in param_groups),
     )
     adamw_kwargs: dict[str, Any] = {
         "betas": tuple(opt_cfg.get("betas", [0.9, 0.95])),
@@ -3001,21 +3238,22 @@ def main(argv: list[str] | None = None) -> int:
                 lm_head_chunk_blocks=lm_head_chunk_blocks,
             )
 
-            loss_scaled = total_loss / float(args.grad_accum)
+            loss_weight = float(bsz) / float(target_global_batch_size)
+            loss_scaled = total_loss * loss_weight
             loss_scaled.backward()
             accum_loss_t.add_(loss_scaled.detach().float())
             step_tokens_t.add_(attention_mask.sum())
             if last_metrics.get("num_valid_blocks", 1) > 0 and "lilicorr_selected_prefix" in last_metrics:
                 for mk in _TRACKED_METRIC_KEYS:
-                    accum_metrics_sum[mk] = accum_metrics_sum.get(mk, 0.0) + float(last_metrics.get(mk, 0.0))
-                accum_valid_micros += 1
+                    accum_metrics_sum[mk] = accum_metrics_sum.get(mk, 0.0) + float(last_metrics.get(mk, 0.0)) * float(bsz)
+                accum_valid_micros += bsz
             micro_in_accum += 1
             samples_in_accum += bsz
             samples_seen += bsz
             samples_seen_in_epoch += bsz
             batch_idx_in_epoch += 1
 
-            if micro_in_accum < args.grad_accum:
+            if samples_in_accum < target_global_batch_size:
                 continue
 
             accum_loss = float(accum_loss_t.item())
@@ -3045,7 +3283,7 @@ def main(argv: list[str] | None = None) -> int:
 
             if global_step % 5 == 0 or global_step == 1:
                 lrs = scheduler.get_last_lr()
-                lr_str = f"{lrs[0]:.2e}/{lrs[1]:.2e}" if len(lrs) > 1 else f"{lrs[0]:.2e}"
+                lr_str = "/".join(f"{lr:.2e}" for lr in lrs)
                 LOGGER.info(
                     "step=%d/%d loss=%.4f (orig=%.4f lili=%.4f) pref=%.2f (top1=%.2f ora=%.2f) "
                     "grad=%.3f lr=%s tok/s=%.0f vram=%.2fGB",
@@ -3194,6 +3432,9 @@ def main(argv: list[str] | None = None) -> int:
                         window_mode=window_mode,
                         teacher_max_model_len=teacher_max_model_len,
                         block_size=block_size,
+                        global_batch_size=target_global_batch_size,
+                        extra_ratio=float(args.extra_traces_ratio),
+                        long_seq_threshold=int(args.long_seq_threshold),
                     ),
                     epoch,
                     shared_weights,
@@ -3309,7 +3550,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run_steps > 0:
             peak_vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if torch.cuda.is_available() else 0.0
             gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-            vram_limit = 74.0 if "H100" in gpu_name else 80.0
+            vram_limit = 140.0 if "B200" in gpu_name else (74.0 if "H100" in gpu_name else 80.0)
             first_avg = sum(step_losses[: min(5, len(step_losses))]) / max(1, min(5, len(step_losses)))
             last_avg = sum(step_losses[-min(5, len(step_losses)) :]) / max(1, min(5, len(step_losses)))
             g42_report = {

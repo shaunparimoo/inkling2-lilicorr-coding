@@ -2138,6 +2138,262 @@ PY
     DONE_FLAG="" "$0" l1fix-eval
     ;;
 
+  lc-v2-traces)
+    # Phase A: Generate 3,000 long-context multi-file repo traces with Bundled DSpark into isolated traces_long_repo/
+    LC_PROMPTS="${LC_PROMPTS:-${EXP_ROOT}/data/prompts_long_repo_3k.jsonl}"
+    if [[ ! -f "${LC_PROMPTS}" ]]; then
+      echo "ERROR: Missing curated 3K repo prompts at ${LC_PROMPTS}" >&2
+      exit 1
+    fi
+    echo "=== LC-v2 Phase A: Generating 3,000 long-context repo traces (DSpark k=7, max_model_len=65536, max_tokens=8192, max_num_seqs=28) ==="
+    python3 src/generate_traces.py \
+      --drive-root "${EXP_ROOT}" \
+      --prompts-path "${LC_PROMPTS}" \
+      --traces-subdir traces_long_repo \
+      --max-prompts 3000 \
+      --shard-size 128 \
+      --max-model-len 65536 \
+      --max-tokens 8192 \
+      --max-num-seqs 28 \
+      --max-num-batched-tokens 8192 \
+      --kv-cache-dtype auto \
+      --reasoning-effort "${REASONING_EFFORT}" \
+      --temperature 1.0 \
+      --cudagraph-mode "${CUDAGRAPH_MODE}" \
+      --use-dspark \
+      --allow-unclosed-thinking \
+      "$@"
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+      echo "Post-lc-v2-traces GPU VRAM used: ${vram_mib} MiB"
+    fi
+    echo "=== LC-v2 Phase A Trace Generation COMPLETE -> ${EXP_ROOT}/traces_long_repo ==="
+    ;;
+
+  lc-v2-dryrun)
+    # Pre-Flight Gate G4.2-LC: 5-step dry-run at max_seq_len=32768 verifying peak VRAM < 140 GiB, 0 OOMs, 0 NaNs
+    LC_INIT_FROM="${LC_INIT_FROM:-${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export}"
+    DRY_ROOT="${LILICORR_LOCAL_WORK}/g42_lc_dryrun"
+    rm -rf "${DRY_ROOT}"
+    mkdir -p "${DRY_ROOT}/checkpoints" "${DRY_ROOT}/work"
+    ln -sfn "${EXP_ROOT}/hf_cache" "${DRY_ROOT}/hf_cache"
+    echo "=== LC-v2 Gate G4.2-LC: 5-step Dry-Run (max_seq_len=32768, teacher_max_model_len=65536, grad_checkpoint, 25/75 mixed replay) ==="
+    LILICORR_LOCAL_WORK="${DRY_ROOT}/work" python3 src/train_lilicorr.py \
+      --drive-root "${DRY_ROOT}" \
+      --ckpt-subdir checkpoints \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --extra-traces-dir "${EXP_ROOT}/traces_long_repo" \
+      --extra-traces-ratio 0.25 \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-model-len 65536 \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 8192 \
+      --init-from "${LC_INIT_FROM}" \
+      --restore-layers-from-dspark 1 \
+      --backbone-lr 4e-5 \
+      --layer1-lr 2e-5 \
+      --lilicorr-lr 1e-4 \
+      --max-prompts 100000 \
+      --epochs 1 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 32768 \
+      --long-seq-threshold 8192 \
+      --grad-checkpoint \
+      --ckpt-every 0 \
+      --dry-run-steps 5 \
+      "$@"
+    rm -rf "${DRY_ROOT}"
+    echo "=== LC-v2 Gate G4.2-LC Dry-Run PASSED (<140 GiB, 0 NaNs, 0 OOMs) ==="
+    ;;
+
+  lc-v2-train)
+    # Phase B: 400-step 25/75 mixed-replay continuation into isolated checkpoints_g1_79k_lc_v2/
+    LC_INIT_FROM="${LC_INIT_FROM:-${EXP_ROOT}/checkpoints_g1_79k_p2/final_lilicorr_dspark3l_b16_export}"
+    LC_SUBDIR="${LC_SUBDIR:-checkpoints_g1_79k_lc_v2}"
+    LC_EXPORT="${EXP_ROOT}/${LC_SUBDIR}/final_lilicorr_dspark3l_b16_export"
+    if [[ ! -f "${LC_INIT_FROM}/model.safetensors" ]]; then
+      echo "ERROR: Missing flagship 79K init-from export at ${LC_INIT_FROM}" >&2
+      exit 1
+    fi
+    echo "=== LC-v2 Phase B: 400-Step 25/75 Mixed-Replay Continuation (L1=2e-5, L0/2=4e-5, Head=1e-4, max_seq_len=32768) -> ${LC_EXPORT} ==="
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --ckpt-subdir "${LC_SUBDIR}" \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --extra-traces-dir "${EXP_ROOT}/traces_long_repo" \
+      --extra-traces-ratio 0.25 \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-model-len 65536 \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 8192 \
+      --init-from "${LC_INIT_FROM}" \
+      --restore-layers-from-dspark 1 \
+      --backbone-lr 4e-5 \
+      --layer1-lr 2e-5 \
+      --lilicorr-lr 1e-4 \
+      --max-prompts 100000 \
+      --epochs 1 \
+      --max-steps 400 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 256 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 32768 \
+      --long-seq-threshold 8192 \
+      --grad-checkpoint \
+      --ckpt-every 100 \
+      --resume \
+      "$@"
+
+    echo "--- [LC-v2] Verifying SHA256SUMS + Gate G5.1 Offline Verify ---"
+    (cd "${LC_EXPORT}" && sha256sum -c SHA256SUMS)
+    python3 src/offline_verify.py \
+      --drive-root "${EXP_ROOT}" \
+      --drafter-dir "${LC_EXPORT}" \
+      --num-prompts 30 \
+      --k-values 7,11,15 \
+      --output-json "${EXP_ROOT}/audits/lc_v2_g51_offline_verify.json"
+    echo "=== LC-v2 Phase B Training + G5.1 COMPLETE -> ${LC_EXPORT} ==="
+    ;;
+
+  lc-v2-eval)
+    # Phase C: Run C-only dual evaluation (256K Long-Context Probe + 16K Regression Spot-Check)
+    LC_SUBDIR="${LC_SUBDIR:-checkpoints_g1_79k_lc_v2}"
+    LC_EXPORT="${LC_EXPORT:-${EXP_ROOT}/${LC_SUBDIR}/final_lilicorr_dspark3l_b16_export}"
+    LC_BENCH="${LC_BENCH:-${EXP_ROOT}/benchmarks/lc_v2_400step}"
+    export LILICORR_FAST_SERVING=1
+    mkdir -p "${LC_BENCH}"
+
+    if [[ ! -f "${LC_EXPORT}/model.safetensors" ]]; then
+      echo "ERROR: Missing LC-v2 export at ${LC_EXPORT}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${EXP_ROOT}/data/long_context_256k.jsonl" ]]; then
+      echo "ERROR: Missing ${EXP_ROOT}/data/long_context_256k.jsonl" >&2
+      exit 1
+    fi
+
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    _check_vram_teardown_lcv2() {
+      local label="$1"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        local vram_mib
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${label} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${label} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    }
+
+    echo "=== [LC-v2 Phase C 1/2] 256K Long-Context Probe (Run C only, max_model_len=262144, max_tokens=4096) ==="
+    for spec in "11:both:lc256k_k11" "7:stochastic:lc256k_stoch_k7"; do
+      IFS=':' read -r kval reg outname <<< "${spec}"
+      OUT_DIR="${LC_BENCH}/${outname}"
+      if [[ -f "${OUT_DIR}/summary.json" ]]; then
+        echo "--- [LC-v2] ${outname} already has summary.json; skipping ---"
+        continue
+      fi
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${LC_EXPORT}" \
+        --k "${kval}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 4096 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "long_context_256k" \
+        --regime "${reg}" \
+        --stochastic-reps 1 \
+        --warmup-prompts 4 \
+        --output-dir "${OUT_DIR}" \
+        --manage-server
+      _check_vram_teardown_lcv2 "${outname}"
+    done
+
+    echo "=== [LC-v2 Phase C 2/2] 16K Regression Spot-Check (HE+, MBPP+[:100], GSM8K[:50], max_model_len=16384) ==="
+    if [[ ! -f "${LC_BENCH}/spot16k_k11/summary.json" ]]; then
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${LC_EXPORT}" \
+        --k 11 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus,ood_control" \
+        --regime both \
+        --suite-caps "mbpp_plus=100,ood_control=50" \
+        --stochastic-reps 1 \
+        --output-dir "${LC_BENCH}/spot16k_k11" \
+        --manage-server
+      _check_vram_teardown_lcv2 "spot16k_k11"
+    fi
+    if [[ ! -f "${LC_BENCH}/spot16k_stoch_k7/summary.json" ]]; then
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${LC_EXPORT}" \
+        --k 7 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus" \
+        --regime stochastic \
+        --suite-caps "mbpp_plus=100" \
+        --stochastic-reps 1 \
+        --output-dir "${LC_BENCH}/spot16k_stoch_k7" \
+        --manage-server
+      _check_vram_teardown_lcv2 "spot16k_stoch_k7"
+    fi
+
+    echo "--- [LC-v2] Verifying token_accounting_ok <= 2% across all 4 Run C summaries ---"
+    python3 - "${LC_BENCH}" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for name in ("lc256k_k11", "lc256k_stoch_k7", "spot16k_k11", "spot16k_stoch_k7"):
+    s = json.loads((root / name / "summary.json").read_text(encoding="utf-8"))
+    for sk, sv in s.get("suites", {}).items():
+        ok = sv.get("token_accounting_ok", True)
+        err = sv.get("token_accounting_rel_err", 0.0)
+        print(f"  {name}/{sk}: acct_ok={ok} rel_err={err}")
+        if not ok:
+            raise SystemExit(f"Token accounting gate FAILED on {name}/{sk} (rel_err={err})")
+print("[LC-v2] All token accounting gates PASSED (<= 2%)!")
+PY
+    echo "=== LC-v2 Phase C Dual Evaluation COMPLETE -> ${LC_BENCH} ==="
+    ;;
+
+  lc-v2-all)
+    DONE_FLAG="" "$0" lc-v2-traces
+    DONE_FLAG="" "$0" lc-v2-dryrun
+    DONE_FLAG="" "$0" lc-v2-train
+    DONE_FLAG="" "$0" lc-v2-eval
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \

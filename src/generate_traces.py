@@ -101,6 +101,7 @@ def check_trace_quality(
     finish_reason: str,
     content_thinking_id: int | None = None,
     content_text_id: int | None = None,
+    allow_unclosed_thinking: bool = False,
 ) -> tuple[bool, str | None, dict[str, Any]]:
     """Apply Stage 4a quantitative quality filters and compute per-trace diagnostics.
 
@@ -149,7 +150,7 @@ def check_trace_quality(
         return False, "padded_token_id_ge_200058", diag
     if len(completion_token_ids) < 4:
         return False, "too_short_lt_4", diag
-    if unclosed_thinking_truncation:
+    if unclosed_thinking_truncation and not allow_unclosed_thinking:
         return False, "unclosed_thinking_truncation", diag
     if finish_reason == "stop" and reached_content_text and not post_text_clean:
         return False, "empty_content_text", diag
@@ -551,6 +552,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enable lossless bundled DSpark speculative decoding (k=7, probabilistic, adaptive=False) for Gate 0.5 speed A/B.",
     )
+    parser.add_argument(
+        "--allow-unclosed-thinking",
+        action="store_true",
+        help="Keep non-repetitive, non-padded finish_reason='length' traces even if thinking did not close (for long-context repo traces).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic generation seed.")
     parser.add_argument("--model-id", type=str, default="thinkingmachines/Inkling-2-Mini", help="Target HF model ID.")
     parser.add_argument("--stage0-report", type=Path, default=None, help="Path to stage0_report.json.")
@@ -840,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
                     finish_reason,
                     content_thinking_id=s0_meta["content_thinking_id"],
                     content_text_id=s0_meta["content_text_id"],
+                    allow_unclosed_thinking=args.allow_unclosed_thinking,
                 )
                 diag["source"] = rec.get("source", "unknown")
                 all_diagnostics.append(diag)
@@ -948,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
                             finish_reason,
                             content_thinking_id=s0_meta["content_thinking_id"],
                             content_text_id=s0_meta["content_text_id"],
+                            allow_unclosed_thinking=args.allow_unclosed_thinking,
                         )
                         diag["source"] = rec.get("source", "unknown")
                         all_diagnostics.append(diag)
@@ -1020,6 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
                             finish_reason,
                             content_thinking_id=s0_meta["content_thinking_id"],
                             content_text_id=s0_meta["content_text_id"],
+                            allow_unclosed_thinking=args.allow_unclosed_thinking,
                         )
                         diag["source"] = rec.get("source", "unknown")
                         all_diagnostics.append(diag)
