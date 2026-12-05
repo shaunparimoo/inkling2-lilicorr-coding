@@ -2394,6 +2394,238 @@ PY
     DONE_FLAG="" "$0" lc-v2-eval
     ;;
 
+  kl-g1-dryrun)
+    # Gate G4.2-KL: 5-step 48K Inline Soft-KL dry-run (< 150 GiB VRAM, 0 NaNs, teacher_top1_match sanity check)
+    KL_SUBDIR="${KL_SUBDIR:-checkpoints_g1_79k_kl_g1}"
+    KL_INIT_FROM="${KL_INIT_FROM:-${EXP_ROOT}/checkpoints_g1_79k_lc_v2/export}"
+    if [[ ! -f "${KL_INIT_FROM}/model.safetensors" ]]; then
+      echo "ERROR: Missing LC-v2 @ 400 init-from export at ${KL_INIT_FROM}" >&2
+      exit 1
+    fi
+    if [[ ! -d "${EXP_ROOT}/traces_long_repo" ]]; then
+      echo "ERROR: Missing archived 3K long-repo traces at ${EXP_ROOT}/traces_long_repo" >&2
+      exit 1
+    fi
+    echo "=== Gate G4.2-KL: 5-step 48K Inline Soft-KL Dry-Run (backbone_kl=0.85, head_soft_ce=0.50, max_seq_len=49152) ==="
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --ckpt-subdir "${KL_SUBDIR}_dryrun" \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --extra-traces-dir "${EXP_ROOT}/traces_long_repo" \
+      --extra-traces-ratio 0.25 \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-model-len 65536 \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 8192 \
+      --init-from "${KL_INIT_FROM}" \
+      --backbone-lr 3e-5 \
+      --layer1-lr 1.5e-5 \
+      --lilicorr-lr 8e-5 \
+      --backbone-kl-alpha 0.85 \
+      --head-soft-ce-alpha 0.5 \
+      --max-prompts 100000 \
+      --epochs 1 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 64 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 49152 \
+      --long-seq-threshold 8192 \
+      --grad-checkpoint \
+      --dry-run-steps 5 \
+      "$@"
+    echo "=== Gate G4.2-KL Dry-Run PASSED ==="
+    ;;
+
+  kl-g1-train)
+    # Gate 1 Training: 300-step Inline Soft-KL + 48K window continuation from LC-v2 @ 400
+    KL_SUBDIR="${KL_SUBDIR:-checkpoints_g1_79k_kl_g1}"
+    KL_INIT_FROM="${KL_INIT_FROM:-${EXP_ROOT}/checkpoints_g1_79k_lc_v2/export}"
+    KL_EXPORT="${EXP_ROOT}/${KL_SUBDIR}/final_lilicorr_dspark3l_b16_export"
+    if [[ ! -f "${KL_INIT_FROM}/model.safetensors" ]]; then
+      echo "ERROR: Missing LC-v2 @ 400 init-from export at ${KL_INIT_FROM}" >&2
+      exit 1
+    fi
+    if [[ ! -d "${EXP_ROOT}/traces_long_repo" ]]; then
+      echo "ERROR: Missing archived 3K long-repo traces at ${EXP_ROOT}/traces_long_repo" >&2
+      exit 1
+    fi
+    echo "=== Gate 1 Soft-KL Training: 300 Steps (L1=1.5e-5, L0/2=3e-5, Head=8e-5, KL=0.85/0.50, 48K) -> ${KL_EXPORT} ==="
+    python3 src/train_lilicorr.py \
+      --drive-root "${EXP_ROOT}" \
+      --ckpt-subdir "${KL_SUBDIR}" \
+      --config configs/lilicorr_inkling2_dspark3l_b16.yaml \
+      --traces-dir "${EXP_ROOT}/traces" \
+      --extra-traces-dir "${EXP_ROOT}/traces_long_repo" \
+      --extra-traces-ratio 0.25 \
+      --teacher-mode "${TEACHER_MODE}" \
+      --teacher-max-model-len 65536 \
+      --teacher-max-num-seqs 2 \
+      --teacher-max-num-batched-tokens 8192 \
+      --init-from "${KL_INIT_FROM}" \
+      --backbone-lr 3e-5 \
+      --layer1-lr 1.5e-5 \
+      --lilicorr-lr 8e-5 \
+      --backbone-kl-alpha 0.85 \
+      --head-soft-ce-alpha 0.5 \
+      --max-prompts 100000 \
+      --epochs 1 \
+      --max-steps 300 \
+      --micro-batch-size 2 \
+      --grad-accum 32 \
+      --num-anchors 256 \
+      --lm-head-chunk-blocks 64 \
+      --dynamo-cache-limit 64 \
+      --max-seq-len 49152 \
+      --long-seq-threshold 8192 \
+      --grad-checkpoint \
+      --ckpt-every 100 \
+      --resume \
+      "$@"
+
+    echo "--- [KL-G1] Verifying SHA256SUMS + Gate G5.1 Offline Verify ---"
+    (cd "${KL_EXPORT}" && sha256sum -c SHA256SUMS)
+    python3 src/offline_verify.py \
+      --drive-root "${EXP_ROOT}" \
+      --drafter-dir "${KL_EXPORT}" \
+      --num-prompts 30 \
+      --k-values 7,11,15 \
+      --output-json "${EXP_ROOT}/audits/kl_g1_g51_offline_verify.json"
+    echo "=== Gate 1 Soft-KL Training + G5.1 COMPLETE -> ${KL_EXPORT} ==="
+    ;;
+
+  kl-g1-eval)
+    # Gate 1 Dual Evaluation (Run C-only): 256K Long-Context Probe + 16K Regression Spot-Check
+    KL_SUBDIR="${KL_SUBDIR:-checkpoints_g1_79k_kl_g1}"
+    KL_EXPORT="${KL_EXPORT:-${EXP_ROOT}/${KL_SUBDIR}/final_lilicorr_dspark3l_b16_export}"
+    KL_BENCH="${KL_BENCH:-${EXP_ROOT}/benchmarks/kl_g1_300step}"
+    export LILICORR_FAST_SERVING=1
+    mkdir -p "${KL_BENCH}"
+
+    if [[ ! -f "${KL_EXPORT}/model.safetensors" ]]; then
+      echo "ERROR: Missing KL-G1 export at ${KL_EXPORT}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${EXP_ROOT}/data/long_context_256k.jsonl" ]]; then
+      echo "ERROR: Missing ${EXP_ROOT}/data/long_context_256k.jsonl" >&2
+      exit 1
+    fi
+
+    python3 patches/apply_vllm_lilicorr_patch.py --apply
+    python3 patches/apply_vllm_lilicorr_patch.py --check
+
+    _check_vram_teardown_klg1() {
+      local label="$1"
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        local vram_mib
+        vram_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+        echo "Post-${label} GPU VRAM used: ${vram_mib} MiB"
+        if [[ "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib > 500 )); then
+          echo "ERROR: GPU VRAM did not tear down cleanly after ${label} (${vram_mib} MiB > 500 MiB)." >&2
+          exit 1
+        fi
+      fi
+    }
+
+    echo "=== [KL-G1 Eval 1/2] 256K Long-Context Probe (Run C only, max_model_len=262144, max_tokens=4096) ==="
+    for spec in "11:both:lc256k_k11" "7:stochastic:lc256k_stoch_k7"; do
+      IFS=':' read -r kval reg outname <<< "${spec}"
+      OUT_DIR="${KL_BENCH}/${outname}"
+      if [[ -f "${OUT_DIR}/summary.json" ]]; then
+        echo "--- [KL-G1] ${outname} already has summary.json; skipping ---"
+        continue
+      fi
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${KL_EXPORT}" \
+        --k "${kval}" \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 4096 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "long_context_256k" \
+        --regime "${reg}" \
+        --stochastic-reps 1 \
+        --warmup-prompts 4 \
+        --output-dir "${OUT_DIR}" \
+        --manage-server
+      _check_vram_teardown_klg1 "${outname}"
+    done
+
+    echo "=== [KL-G1 Eval 2/2] 16K Regression Spot-Check (HE+, MBPP+[:100], GSM8K[:50], max_model_len=16384) ==="
+    if [[ ! -f "${KL_BENCH}/spot16k_k11/summary.json" ]]; then
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${KL_EXPORT}" \
+        --k 11 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus,ood_control" \
+        --regime both \
+        --suite-caps "mbpp_plus=100,ood_control=50" \
+        --stochastic-reps 1 \
+        --output-dir "${KL_BENCH}/spot16k_k11" \
+        --manage-server
+      _check_vram_teardown_klg1 "spot16k_k11"
+    fi
+    if [[ ! -f "${KL_BENCH}/spot16k_stoch_k7/summary.json" ]]; then
+      python3 src/benchmark_vllm.py \
+        --drive-root "${EXP_ROOT}" \
+        --arm run_c_lilicorr \
+        --draft-model "${KL_EXPORT}" \
+        --k 7 \
+        --concurrency 1 \
+        --reasoning-effort "${REASONING_EFFORT}" \
+        --max-tokens 12288 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 2048 \
+        --gpu-memory-utilization 0.90 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}" \
+        --suites "humaneval_plus,mbpp_plus" \
+        --regime stochastic \
+        --suite-caps "mbpp_plus=100" \
+        --stochastic-reps 1 \
+        --output-dir "${KL_BENCH}/spot16k_stoch_k7" \
+        --manage-server
+      _check_vram_teardown_klg1 "spot16k_stoch_k7"
+    fi
+
+    echo "--- [KL-G1] Verifying token_accounting_ok <= 2% across all 4 Run C summaries ---"
+    python3 - "${KL_BENCH}" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for name in ("lc256k_k11", "lc256k_stoch_k7", "spot16k_k11", "spot16k_stoch_k7"):
+    s = json.loads((root / name / "summary.json").read_text(encoding="utf-8"))
+    for sk, sv in s.get("suites", {}).items():
+        ok = sv.get("token_accounting_ok", True)
+        err = sv.get("token_accounting_rel_err", 0.0)
+        print(f"  {name}/{sk}: acct_ok={ok} rel_err={err}")
+        if not ok:
+            raise SystemExit(f"Token accounting gate FAILED on {name}/{sk} (rel_err={err})")
+print("[KL-G1] All token accounting gates PASSED (<= 2%)!")
+PY
+    echo "=== Gate 1 Dual Evaluation COMPLETE -> ${KL_BENCH} ==="
+    ;;
+
+  kl-g1-all)
+    DONE_FLAG="" "$0" kl-g1-dryrun
+    DONE_FLAG="" "$0" kl-g1-train
+    DONE_FLAG="" "$0" kl-g1-eval
+    ;;
+
   offline-verify|verify)
     echo "=== Gate G5.1: 30-prompt offline verification harness ==="
     python3 src/offline_verify.py \

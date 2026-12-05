@@ -2022,6 +2022,8 @@ def compute_modelopt_lilicorr_loss(
     soft_cap: float = LOGIT_SOFT_CAP,
     unpadded_vocab_size: int = UNPADDED_VOCAB_SIZE,
     lm_head_chunk_blocks: int = 512,
+    backbone_kl_alpha: float = 0.0,
+    head_soft_ce_alpha: float = 0.0,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact ModelOpt `HFLiLiCorrModel` training step with Inkling-2-Mini FP32 soft-cap-before-mask.
@@ -2147,32 +2149,73 @@ def compute_modelopt_lilicorr_loss(
     slot_pos_weights = pos_weights[:, :, 1:]  # [B, N, num_slots]
     weight_sum = slot_pos_weights.sum() + 1e-6
 
-    # 5. Chunked shared lm_head + mandatory FP32 soft-cap-before-mask + CE + top-k candidates
+    # 5. Chunked shared lm_head + mandatory FP32 soft-cap-before-mask + CE/Soft-KL + top-k candidates
     valid_vocab = min(shared_weights.vocab_size, unpadded_vocab_size)
     ground_truth = target_ids[:, :, 1:].clamp(max=valid_vocab - 1)  # [B, N, num_slots]
     draft_slots = draft_hidden.view(bsz, n_blocks, block_size, -1)[:, :, 1:, :]  # [B, N, num_slots, H]
+
+    kl_alpha = float(backbone_kl_alpha)
+    head_soft_alpha = float(head_soft_ce_alpha)
+    if not (0.0 <= kl_alpha <= 1.0):
+        raise ValueError(f"backbone_kl_alpha must be in [0.0, 1.0], got {kl_alpha}")
+    if not (0.0 <= head_soft_alpha <= 1.0):
+        raise ValueError(f"head_soft_ce_alpha must be in [0.0, 1.0], got {head_soft_alpha}")
+
+    # Visit 48 (last H channels of target_hidden) is post-final-RMSNorm base_hidden.
+    # Next-token teacher logits for label at `label_pos` live at `pred_pos = label_pos - 1`.
+    need_pred_h = kl_alpha > 0.0 or w_pen > 0.0 or head_soft_alpha > 0.0
+    pred_h_all: torch.Tensor | None = None
+    if need_pred_h:
+        with torch.no_grad():
+            hidden_dim = shared_weights.hidden_size
+            base_hidden = target_hidden[..., -hidden_dim:].detach()  # [B, L, H]
+            pred_pos = (target_positions[:, :, 1:] - 1).clamp(min=0, max=seq_len - 1)  # [B, N, num_slots]
+            gather_idx = pred_pos.reshape(bsz, -1, 1).expand(-1, -1, hidden_dim)
+            pred_h_all = torch.gather(base_hidden, 1, gather_idx).view(
+                bsz, n_blocks, num_slots, hidden_dim
+            )
 
     def _lm_head_chunk_fn(
         h_chunk: torch.Tensor,
         t_chunk: torch.Tensor,
         w_chunk: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        pred_h_chunk: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         raw_chunk = shared_weights.project_logits(h_chunk)
         soft_chunk = apply_softcap_and_vocab_mask(
             raw_chunk, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size
         )
         logits_chunk = soft_chunk[..., :valid_vocab]  # [B, C, num_slots, valid_vocab], FP32
         log_probs_chunk = F.log_softmax(logits_chunk, dim=-1)
-        ce_chunk = F.nll_loss(
+        hard_ce_chunk = F.nll_loss(
             log_probs_chunk.reshape(-1, valid_vocab),
             t_chunk.reshape(-1),
             reduction="none",
         )
+        if kl_alpha > 0.0:
+            assert pred_h_chunk is not None
+            with torch.no_grad():
+                tgt_raw = shared_weights.project_logits(pred_h_chunk.detach())
+                tgt_soft = apply_softcap_and_vocab_mask(
+                    tgt_raw, soft_cap=soft_cap, unpadded_vocab_size=unpadded_vocab_size
+                )[..., :valid_vocab]
+                tgt_probs = F.softmax(tgt_soft, dim=-1)
+                valid_w_mask = (w_chunk > 0.0).float()
+                t_match_num = ((tgt_soft.argmax(dim=-1) == t_chunk).float() * valid_w_mask).sum()
+                t_match_den = valid_w_mask.sum()
+                del tgt_raw, tgt_soft
+            kl_ce_chunk = -(tgt_probs * log_probs_chunk).sum(dim=-1).reshape(-1)
+            del tgt_probs
+            ce_chunk = kl_alpha * kl_ce_chunk + (1.0 - kl_alpha) * hard_ce_chunk
+        else:
+            ce_chunk = hard_ce_chunk
+            t_match_num = h_chunk.new_zeros((), dtype=torch.float32)
+            t_match_den = h_chunk.new_zeros((), dtype=torch.float32)
         ce_sum_chunk = (ce_chunk * w_chunk.reshape(-1)).sum()
         with torch.no_grad():
             _, cand_ids_chunk = torch.topk(log_probs_chunk.detach(), k=topk, dim=-1)
         cand_lp_chunk = torch.gather(log_probs_chunk, -1, cand_ids_chunk)
-        return ce_sum_chunk, cand_ids_chunk, cand_lp_chunk
+        return ce_sum_chunk, cand_ids_chunk, cand_lp_chunk, t_match_num, t_match_den
 
     chunk_size = int(lm_head_chunk_blocks) if lm_head_chunk_blocks and lm_head_chunk_blocks > 0 else n_blocks
     use_chunk_ckpt = chunk_size < n_blocks and torch.is_grad_enabled() and draft_slots.requires_grad
@@ -2180,20 +2223,32 @@ def compute_modelopt_lilicorr_loss(
     ce_sums: list[torch.Tensor] = []
     cand_ids_chunks: list[torch.Tensor] = []
     cand_lp_chunks: list[torch.Tensor] = []
+    t_match_nums: list[torch.Tensor] = []
+    t_match_dens: list[torch.Tensor] = []
     for blk_start in range(0, n_blocks, chunk_size):
         blk_end = min(blk_start + chunk_size, n_blocks)
         h_c = draft_slots[:, blk_start:blk_end, :, :]
         t_c = ground_truth[:, blk_start:blk_end, :]
         w_c = slot_pos_weights[:, blk_start:blk_end, :]
+        p_c = pred_h_all[:, blk_start:blk_end, :, :] if (kl_alpha > 0.0 and pred_h_all is not None) else None
         if use_chunk_ckpt:
-            ce_s, c_ids, c_lp = torch_checkpoint(_lm_head_chunk_fn, h_c, t_c, w_c, use_reentrant=False)
+            ce_s, c_ids, c_lp, tm_n, tm_d = torch_checkpoint(
+                _lm_head_chunk_fn, h_c, t_c, w_c, p_c, use_reentrant=False
+            )
         else:
-            ce_s, c_ids, c_lp = _lm_head_chunk_fn(h_c, t_c, w_c)
+            ce_s, c_ids, c_lp, tm_n, tm_d = _lm_head_chunk_fn(h_c, t_c, w_c, p_c)
         ce_sums.append(ce_s)
         cand_ids_chunks.append(c_ids)
         cand_lp_chunks.append(c_lp)
+        t_match_nums.append(tm_n.detach())
+        t_match_dens.append(tm_d.detach())
 
     origin_loss = torch.stack(ce_sums).sum() / weight_sum
+    teacher_top1_match = (
+        float((torch.stack(t_match_nums).sum() / torch.stack(t_match_dens).sum().clamp_min(1.0)).item())
+        if kl_alpha > 0.0
+        else 0.0
+    )
 
     # 6. LiLiCorr candidate-lattice reranker loss (exact `HFLiLiCorrModel._compute_lilicorr_loss`)
     batch_blocks = bsz * n_blocks
@@ -2252,7 +2307,28 @@ def compute_modelopt_lilicorr_loss(
     supervised = forced_prefix.to(dtype=cross_entropy.dtype) * valid_block.to(dtype=cross_entropy.dtype)
     denominator = supervised.sum().clamp_min(1.0)
 
-    ce_loss = (cross_entropy * supervised).sum() / denominator
+    potentials = torch.stack(node_potentials, dim=1)  # [batch_blocks, num_slots, topk]
+    cand_target_logits: torch.Tensor | None = None
+    if w_pen > 0.0 or head_soft_alpha > 0.0:
+        assert pred_h_all is not None
+        with torch.no_grad():
+            pred_h_flat = pred_h_all.reshape(batch_blocks, num_slots, shared_weights.hidden_size)
+            cand_target_raw = shared_weights.project_candidate_logits(pred_h_flat, candidate_ids)
+            cand_target_logits = soft_cap * torch.tanh(cand_target_raw / soft_cap)
+
+    if head_soft_alpha > 0.0:
+        assert cand_target_logits is not None
+        with torch.no_grad():
+            cand_target_probs = F.softmax(cand_target_logits.float(), dim=-1)
+        head_log_probs = F.log_softmax(potentials.float(), dim=-1)
+        soft_ce_head = -(cand_target_probs * head_log_probs).sum(dim=-1)
+        blended_head_ce = (
+            head_soft_alpha * soft_ce_head.to(dtype=cross_entropy.dtype)
+            + (1.0 - head_soft_alpha) * cross_entropy
+        )
+        ce_loss = (blended_head_ce * supervised).sum() / denominator
+    else:
+        ce_loss = (cross_entropy * supervised).sum() / denominator
     lilicorr_loss = w_ce * ce_loss
 
     margin_loss = ce_loss.new_zeros(())
@@ -2263,18 +2339,9 @@ def compute_modelopt_lilicorr_loss(
 
     penalty_loss = ce_loss.new_zeros(())
     if w_pen > 0.0:
-        potentials = torch.stack(node_potentials, dim=1)  # [batch_blocks, num_slots, topk]
+        assert cand_target_logits is not None
         head_probs = F.log_softmax(potentials.float(), dim=-1).exp()
-        # Visit 48 (last 2304 channels of target_hidden) is post-final-RMSNorm base_hidden!
-        # Next-token logits for token at `label_pos` live at `label_pos - 1`.
         with torch.no_grad():
-            hidden_dim = shared_weights.hidden_size
-            base_hidden = target_hidden[..., -hidden_dim:]  # [B, L, H]
-            pred_pos = (target_positions[:, :, 1:] - 1).clamp(min=0, max=seq_len - 1)  # [B, N, slots]
-            gather_idx = pred_pos.reshape(bsz, -1, 1).expand(-1, -1, hidden_dim)
-            pred_h = torch.gather(base_hidden, 1, gather_idx).view(batch_blocks, num_slots, hidden_dim)
-            cand_target_raw = shared_weights.project_candidate_logits(pred_h, candidate_ids)
-            cand_target_logits = soft_cap * torch.tanh(cand_target_raw / soft_cap)
             gt_target_logit = cand_target_logits.gather(2, gt_indices.unsqueeze(-1))
             rejection_weight = (gt_target_logit - cand_target_logits).clamp_min(0.0)
         per_slot_pen = (head_probs * rejection_weight).sum(dim=-1)
@@ -2321,6 +2388,7 @@ def compute_modelopt_lilicorr_loss(
             "lilicorr_selected_minus_top1": float((sel_pref - top1_pref).item()),
             "lilicorr_oracle_prefix": float(ora_pref.item()),
             "lilicorr_logfactor_spread": float(spread.item()),
+            "teacher_top1_match": float(teacher_top1_match),
             "num_valid_blocks": int(valid_block.sum().item()),
         }
 
@@ -2722,6 +2790,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional differential LR for global Layer 1 (`layers.1.*`), keeping layers 0/2 at --backbone-lr.",
     )
     parser.add_argument("--lilicorr-lr", type=float, default=None, help="Optional override for YAML optimizer.lilicorr_lr")
+    parser.add_argument(
+        "--backbone-kl-alpha",
+        type=float,
+        default=0.0,
+        help="Inline Soft-KL blend weight for backbone orig_loss (0.0 = pure hard CE; e.g. 0.85 for Gate 1 Soft-KL).",
+    )
+    parser.add_argument(
+        "--head-soft-ce-alpha",
+        type=float,
+        default=0.0,
+        help="Candidate-space Soft-KL blend weight for LiLiCorrHead CE loss (0.0 = pure hard CE; e.g. 0.5 for Gate 1).",
+    )
     parser.add_argument(
         "--extra-traces-dir",
         type=Path,
@@ -3130,6 +3210,7 @@ def main(argv: list[str] | None = None) -> int:
         "lilicorr_selected_prefix",
         "lilicorr_top1_prefix",
         "lilicorr_oracle_prefix",
+        "teacher_top1_match",
     )
 
     if torch.cuda.is_available():
@@ -3236,6 +3317,8 @@ def main(argv: list[str] | None = None) -> int:
                 w_pen=w_pen,
                 margin=margin_val,
                 lm_head_chunk_blocks=lm_head_chunk_blocks,
+                backbone_kl_alpha=float(args.backbone_kl_alpha),
+                head_soft_ce_alpha=float(args.head_soft_ce_alpha),
             )
 
             loss_weight = float(bsz) / float(target_global_batch_size)
@@ -3284,8 +3367,13 @@ def main(argv: list[str] | None = None) -> int:
             if global_step % 5 == 0 or global_step == 1:
                 lrs = scheduler.get_last_lr()
                 lr_str = "/".join(f"{lr:.2e}" for lr in lrs)
+                kl_suffix = (
+                    f" teacher_top1_match={step_metrics.get('teacher_top1_match', 0.0):.4f}"
+                    if float(args.backbone_kl_alpha) > 0.0
+                    else ""
+                )
                 LOGGER.info(
-                    "step=%d/%d loss=%.4f (orig=%.4f lili=%.4f) pref=%.2f (top1=%.2f ora=%.2f) "
+                    "step=%d/%d loss=%.4f (orig=%.4f lili=%.4f) pref=%.2f (top1=%.2f ora=%.2f)%s "
                     "grad=%.3f lr=%s tok/s=%.0f vram=%.2fGB",
                     global_step,
                     total_opt_steps,
@@ -3295,11 +3383,20 @@ def main(argv: list[str] | None = None) -> int:
                     step_metrics.get("lilicorr_selected_prefix", 0.0),
                     step_metrics.get("lilicorr_top1_prefix", 0.0),
                     step_metrics.get("lilicorr_oracle_prefix", 0.0),
+                    kl_suffix,
                     grad_norm,
                     lr_str,
                     tokens_processed / elapsed_s,
                     vram_gb,
                 )
+                if float(args.backbone_kl_alpha) > 0.0 and (global_step == 1 or global_step % 50 == 0):
+                    LOGGER.info(
+                        "[KL Alignment Check] step=%d teacher_top1_match=%.4f (backbone_kl_alpha=%.2f head_soft_ce_alpha=%.2f)",
+                        global_step,
+                        step_metrics.get("teacher_top1_match", 0.0),
+                        float(args.backbone_kl_alpha),
+                        float(args.head_soft_ce_alpha),
+                    )
 
             if global_step % 10 == 0 or global_step == total_opt_steps:
                 pct = 100.0 * global_step / max(1, total_opt_steps)
@@ -3550,7 +3647,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run_steps > 0:
             peak_vram_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if torch.cuda.is_available() else 0.0
             gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-            vram_limit = 140.0 if "B200" in gpu_name else (74.0 if "H100" in gpu_name else 80.0)
+            vram_limit = 150.0 if "B200" in gpu_name else (74.0 if "H100" in gpu_name else 80.0)
             first_avg = sum(step_losses[: min(5, len(step_losses))]) / max(1, min(5, len(step_losses)))
             last_avg = sum(step_losses[-min(5, len(step_losses)) :]) / max(1, min(5, len(step_losses)))
             g42_report = {
