@@ -645,17 +645,32 @@ def _resolve_language_model_parts(model: Any) -> tuple[Any, Any, Any, Any]:
 
 
 class ParquetTraceDataset(Dataset):
-    """Loads Stage 3 Parquet+zstd trace shards (`prompt_token_ids`, `completion_token_ids`)."""
+    """Loads Stage 3 Parquet+zstd trace shards (`prompt_token_ids`, `completion_token_ids`).
 
-    def __init__(self, traces_dir: Path, max_prompts: int = 25000) -> None:
+    Accepts either a single directory (`Path` / `str`) or a comma-separated string /
+    sequence of directories so multiple trace pools (e.g. LC-v2 3K + Gate-2 5K) can be
+    combined cleanly without copying files.
+    """
+
+    def __init__(self, traces_dir: Path | str | Sequence[Path | str], max_prompts: int = 25000) -> None:
         import pyarrow.parquet as pq
 
+        if isinstance(traces_dir, (str, Path)):
+            dir_list = [Path(p.strip()) for p in str(traces_dir).split(",") if p.strip()]
+        else:
+            dir_list = [Path(p) for p in traces_dir]
+        if not dir_list:
+            raise ValueError("Empty traces_dir specification")
+
         self.records: list[dict[str, Any]] = []
-        shard_paths = sorted(traces_dir.glob("shard_*.parquet"))
-        if not shard_paths:
-            shard_paths = sorted(traces_dir.glob("*.parquet"))
-        if not shard_paths:
-            raise FileNotFoundError(f"No Parquet trace shards found in {traces_dir}")
+        shard_paths: list[Path] = []
+        for d in dir_list:
+            found = sorted(d.glob("shard_*.parquet"))
+            if not found:
+                found = sorted(d.glob("*.parquet"))
+            if not found:
+                raise FileNotFoundError(f"No Parquet trace shards found in {d}")
+            shard_paths.extend(found)
 
         for shard in shard_paths:
             if len(self.records) >= max_prompts:
@@ -674,8 +689,14 @@ class ParquetTraceDataset(Dataset):
                 self.records.append({"prompt_token_ids": p_ids, "completion_token_ids": c_ids})
 
         if not self.records:
-            raise ValueError(f"Loaded 0 valid traces from {traces_dir}")
-        LOGGER.info("Loaded %d trace trajectories from %d shard(s) in %s", len(self.records), len(shard_paths), traces_dir)
+            raise ValueError(f"Loaded 0 valid traces from {dir_list}")
+        LOGGER.info(
+            "Loaded %d trace trajectories from %d shard(s) across %d dir(s): %s",
+            len(self.records),
+            len(shard_paths),
+            len(dir_list),
+            ", ".join(str(d) for d in dir_list),
+        )
 
     def __len__(self) -> int:
         return len(self.records)
@@ -2804,9 +2825,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--extra-traces-dir",
-        type=Path,
+        type=str,
         default=None,
-        help="Optional second Parquet traces directory (e.g. long-context repo traces) for mixed replay.",
+        help="Optional second Parquet traces directory (or comma-separated list of directories) for mixed replay.",
     )
     parser.add_argument(
         "--extra-traces-ratio",

@@ -319,6 +319,46 @@ def _collect_clean_repo_files(
     return by_repo, dict(audit)
 
 
+def _parse_strata(spec: str | None) -> tuple[tuple[str, int, int, int], ...]:
+    if not spec or not spec.strip():
+        return STRATA
+    out: list[tuple[str, int, int, int]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        fields = part.split(":")
+        if len(fields) != 4:
+            raise ValueError(f"Invalid strata entry '{part}'; expected name:count:min_toks:max_toks")
+        out.append((fields[0].strip(), int(fields[1]), int(fields[2]), int(fields[3])))
+    if not out:
+        raise ValueError("Empty strata specification")
+    return tuple(out)
+
+
+def _load_existing_prompt_blocklist(exclude_jsonl: Path | None) -> tuple[set[str], set[str]]:
+    """Load prompt_keys and full-content SHA256s from an existing prompt JSONL to prevent duplicates."""
+    keys: set[str] = set()
+    content_hashes: set[str] = set()
+    if exclude_jsonl is None or not exclude_jsonl.is_file():
+        return keys, content_hashes
+    for line in exclude_jsonl.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        txt = "\n".join(m.get("content", "") for m in r.get("messages", []))
+        if txt:
+            content_hashes.add(hashlib.sha256(txt.encode("utf-8")).hexdigest())
+        rfiles = r.get("referenced_files") or []
+        rsyms = r.get("referenced_symbols") or []
+        if len(rfiles) >= 3 and len(rsyms) >= 3:
+            # Bucket-agnostic key so even the same (repo, task, files, symbols) in another bucket is blocked
+            keys.add(
+                f"{r.get('repo','')}|{r.get('task_type','')}|{rfiles[0]}:{rsyms[0]}|{rfiles[1]}:{rsyms[1]}|{rfiles[2]}:{rsyms[2]}"
+            )
+    return keys, content_hashes
+
+
 def build_prompts(
     repos_root: Path,
     probe_jsonl: Path,
@@ -326,11 +366,15 @@ def build_prompts(
     output_jsonl: Path,
     audit_json: Path,
     opt1b_requests_jsonl: Path | None = None,
+    exclude_prompts_jsonl: Path | None = None,
+    strata: tuple[tuple[str, int, int, int], ...] = STRATA,
+    id_prefix: str = "lc_repo",
     seed: int = 1337,
 ) -> dict[str, Any]:
     count_tokens = _load_exact_tokenizer(tokenizer_json)
     probe_paths, probe_sha256s, probe_sigs = _load_probe_blocklist(probe_jsonl)
     eval_8grams = _load_eval_benchmark_ngrams(opt1b_requests_jsonl)
+    excl_keys, excl_hashes = _load_existing_prompt_blocklist(exclude_prompts_jsonl)
 
     by_repo, filter_audit = _collect_clean_repo_files(
         repos_root=repos_root,
@@ -352,19 +396,22 @@ def build_prompts(
     preamble = "Below is a multi-file Python repository snapshot. Read carefully and complete the engineering task at the end.\n\n"
     preamble_toks = count_tokens(preamble)
 
-    # Track file-set + target fingerprints to guarantee 3,000 unique prompts
-    seen_prompt_keys: set[str] = set()
+    # Track file-set + target fingerprints + content hashes to guarantee 100% unique prompts
+    seen_prompt_keys: set[str] = set(excl_keys)
+    seen_content_hashes: set[str] = set(excl_hashes)
     prompts: list[dict[str, Any]] = []
-    bucket_tok_stats: dict[str, list[int]] = {b[0]: [] for b in STRATA}
+    bucket_tok_stats: dict[str, list[int]] = {b[0]: [] for b in strata}
     repo_counts: Counter[str] = Counter()
     task_counts: Counter[str] = Counter()
 
     global_idx = 0
-    for bucket_name, count, min_toks, max_toks in STRATA:
+    for bucket_name, count, min_toks, max_toks in strata:
         # Filter repos that have enough total tokens to fill this bucket
         eligible_repos = [
             (r, w) for r, w in zip(repo_names, repo_weights) if sum(f["tokens"] for f in by_repo[r]) >= min_toks + 1500
         ]
+        if not eligible_repos:
+            raise RuntimeError(f"No repositories have >= {min_toks + 1500} clean tokens for bucket {bucket_name}")
         e_names = [x[0] for x in eligible_repos]
         e_weights = [x[1] for x in eligible_repos]
 
@@ -419,7 +466,7 @@ def build_prompts(
             s1 = rng.choice(f1["symbols"])
             s2 = rng.choice(f2["symbols"])
 
-            prompt_key = f"{bucket_name}|{repo}|{task_type}|{f0['rel_path']}:{s0}|{f1['rel_path']}:{s1}|{f2['rel_path']}:{s2}"
+            prompt_key = f"{repo}|{task_type}|{f0['rel_path']}:{s0}|{f1['rel_path']}:{s1}|{f2['rel_path']}:{s2}"
             if prompt_key in seen_prompt_keys:
                 continue
 
@@ -433,13 +480,17 @@ def build_prompts(
                 s2=s2,
             )
             full_prompt = preamble + "".join(f["block_text"] for f in packed) + footer
+            content_hash = hashlib.sha256(full_prompt.encode("utf-8")).hexdigest()
+            if content_hash in seen_content_hashes:
+                continue
             exact_toks = count_tokens(full_prompt)
             if not (min_toks <= exact_toks <= max_toks):
                 continue
 
             seen_prompt_keys.add(prompt_key)
+            seen_content_hashes.add(content_hash)
             rec = {
-                "id": f"lc_repo_{bucket_name}_{built_in_bucket:04d}",
+                "id": f"{id_prefix}_{bucket_name}_{built_in_bucket:04d}",
                 "source": f"long_repo_{repo}",
                 "bucket": bucket_name,
                 "repo": repo,
@@ -457,7 +508,7 @@ def build_prompts(
             built_in_bucket += 1
             global_idx += 1
 
-    # Shuffle prompts deterministically so Phase A shards have balanced 12k/20k/32k mix from shard 0
+    # Shuffle prompts deterministically so Phase A shards have balanced mix from shard 0
     rng.shuffle(prompts)
 
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
@@ -465,14 +516,18 @@ def build_prompts(
         for r in prompts:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    # Post-hoc verification against probe paths (assert 0 overlap!)
+    # Post-hoc verification against probe paths & existing excluded prompts (assert 0 overlap!)
     used_file_paths = {fp for r in prompts for fp in r["referenced_files"]}
     probe_overlap_check = len(used_file_paths & probe_paths)
     assert probe_overlap_check == 0, f"Contamination detected: {probe_overlap_check} probe path overlaps!"
+    new_hashes = {hashlib.sha256(r["messages"][0]["content"].encode("utf-8")).hexdigest() for r in prompts}
+    excl_overlap_check = len(new_hashes & excl_hashes)
+    assert excl_overlap_check == 0, f"Duplicate prompt overlap detected: {excl_overlap_check}!"
 
     summary = {
         "total_prompts": len(prompts),
         "seed": seed,
+        "id_prefix": id_prefix,
         "repos_used": len(repo_counts),
         "repo_distribution": dict(repo_counts.most_common()),
         "task_type_distribution": dict(task_counts),
@@ -491,7 +546,9 @@ def build_prompts(
             "probe_sha256s_indexed": len(probe_sha256s),
             "probe_minhash_sigs_indexed": len(probe_sigs),
             "eval_benchmark_8grams_indexed": len(eval_8grams),
+            "excluded_existing_prompts_indexed": len(excl_hashes),
             "posthoc_probe_path_overlaps": probe_overlap_check,
+            "posthoc_existing_prompt_overlaps": excl_overlap_check,
             "zero_overlap_verified": True,
         },
     }
@@ -501,13 +558,21 @@ def build_prompts(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build 3,000 decontaminated 12K-48K multi-file repo coding prompts.")
+    ap = argparse.ArgumentParser(description="Build decontaminated multi-file repo coding prompts.")
     ap.add_argument("--repos-root", type=Path, required=True)
     ap.add_argument("--probe-jsonl", type=Path, required=True)
     ap.add_argument("--tokenizer-json", type=Path, required=True)
     ap.add_argument("--output-jsonl", type=Path, required=True)
     ap.add_argument("--audit-json", type=Path, required=True)
     ap.add_argument("--opt1b-requests-jsonl", type=Path, default=None)
+    ap.add_argument("--exclude-prompts-jsonl", type=Path, default=None)
+    ap.add_argument(
+        "--strata",
+        type=str,
+        default=None,
+        help="Comma-separated name:count:min_toks:max_toks (default: 3K 12K-48K strata).",
+    )
+    ap.add_argument("--id-prefix", type=str, default="lc_repo")
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
 
@@ -518,6 +583,9 @@ def main() -> int:
         output_jsonl=args.output_jsonl,
         audit_json=args.audit_json,
         opt1b_requests_jsonl=args.opt1b_requests_jsonl,
+        exclude_prompts_jsonl=args.exclude_prompts_jsonl,
+        strata=_parse_strata(args.strata),
+        id_prefix=args.id_prefix,
         seed=args.seed,
     )
     print(json.dumps(summary, indent=2))
