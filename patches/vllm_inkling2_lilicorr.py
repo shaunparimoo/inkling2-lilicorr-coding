@@ -67,6 +67,86 @@ def _use_fast_serving() -> bool:
     )
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return float(default)
+    return float(raw.strip())
+
+
+def get_stoch_serving_config() -> dict[str, Any]:
+    """Return opt-in lossless stochastic (``T > 0``) serving calibration controls.
+
+    All defaults preserve bit-for-bit baseline behavior. None of these controls
+    alter greedy (``T <= 0``) decoding.
+    """
+    return {
+        "full_vocab_p0": _env_flag("LILICORR_FULL_VOCAB_P0", False),
+        "p0_scale": _env_float("LILICORR_STOCH_P0_SCALE", 1.0),
+        "start_scale": _env_float("LILICORR_STOCH_START_SCALE", 1.0),
+        "pair_scale": _env_float("LILICORR_STOCH_PAIR_SCALE", 1.0),
+        "backbone_blend": _env_float("LILICORR_STOCH_BACKBONE_BLEND", 0.0),
+    }
+
+
+def apply_stochastic_factor_calibration(
+    *,
+    log_start: torch.Tensor,
+    log_pair: torch.Tensor,
+    cand_log_probs: torch.Tensor,
+    idx_map: torch.Tensor,
+    temperature: torch.Tensor,
+    start_scale: float = 1.0,
+    pair_scale: float = 1.0,
+    backbone_blend: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply lossless ``T > 0`` logit-scale & backbone-logprob calibration.
+
+    Only requests with ``temperature > 0`` are scaled/blended; greedy (``T <= 0``)
+    rows are returned bit-for-bit unchanged. Because both Gumbel sampling and
+    ``draft_logits_values`` consume the calibrated factors, Leviathan et al.
+    rejection sampling remains 100% lossless.
+    """
+    if start_scale == 1.0 and pair_scale == 1.0 and backbone_blend == 0.0:
+        return log_start, log_pair
+
+    req_idx0 = idx_map[:, 0]
+    safe_req0 = req_idx0.clamp_min(0)
+    req_temp = torch.where(
+        req_idx0 >= 0,
+        temperature[safe_req0].float(),
+        torch.zeros_like(safe_req0, dtype=torch.float32),
+    )
+    is_stoch = req_temp > 0.0
+
+    ls_f = log_start.float()
+    lp_f = log_pair.float()
+    clp_f = cand_log_probs.float()
+
+    cal_start = ls_f * float(start_scale)
+    if backbone_blend != 0.0:
+        cal_start = cal_start + float(backbone_blend) * clp_f[:, 0, :]
+    eff_start = torch.where(is_stoch.unsqueeze(-1), cal_start, ls_f)
+
+    if lp_f.shape[1] > 0:
+        cal_pair = lp_f * float(pair_scale)
+        if backbone_blend != 0.0:
+            # clp_f[:, 1:, :] has shape [B, n_spec - 1, K]; broadcast over prev_k dim
+            cal_pair = cal_pair + float(backbone_blend) * clp_f[:, 1:, None, :]
+        eff_pair = torch.where(is_stoch.view(-1, 1, 1, 1), cal_pair, lp_f)
+    else:
+        eff_pair = lp_f
+
+    return eff_start, eff_pair
+
+
 def apply_softcap_and_vocab_mask(
     logits: torch.Tensor,
     soft_cap: float = INKLING2_LOGIT_SOFT_CAP,
@@ -169,10 +249,122 @@ if _HAS_TRITON:
             work = tl.where(local_offs == best_local, float("-inf"), work)
 
     @triton.jit
+    def _full_vocab_p0_gumbel_and_write_kernel(
+        raw_p0_ptr,
+        raw_p0_stride_row,
+        idx_map_ptr,
+        sample_pos_ptr,
+        temperature_ptr,
+        seeds_ptr,
+        row_mapping_ptr,
+        draft_logits_ptr,
+        draft_logits_stride_row,
+        out_chunk_score_ptr,
+        out_chunk_id_ptr,
+        vocab_size,
+        unpadded_vocab_size,
+        soft_cap,
+        p0_scale,
+        num_chunks,
+        n_spec,
+        HAS_ROW_MAPPING: tl.constexpr,
+        WRITE_LOGITS_CACHE: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        CHUNK_SIZE: tl.constexpr,
+    ):
+        """Single-pass full-vocab FP32 softcap + Philox Gumbel-max + slot-0 cache write.
+
+        For ``T > 0`` rows, writes exact soft-capped full-vocab logits (scaled by
+        ``p0_scale``, masked to ``-inf`` at ``>= unpadded_vocab_size``) into
+        ``draft_logits_values[cache_row, 0, :]`` and computes chunk-local max
+        Gumbel score/id over ``[0, unpadded_vocab_size)``. For ``T <= 0`` rows,
+        clears ``draft_logits_values[cache_row, 0, :]`` to ``-inf`` so subsequent
+        sparse greedy writes at slot 0 have zero stale entries.
+        """
+        b = tl.program_id(0)
+        chunk = tl.program_id(1)
+        chunk_start = chunk * CHUNK_SIZE
+        local_offs = tl.arange(0, CHUNK_SIZE)
+        vocab_offs = chunk_start + local_offs
+        in_vocab = vocab_offs < vocab_size
+        in_unpadded = vocab_offs < unpadded_vocab_size
+
+        req_idx0 = tl.load(idx_map_ptr + b * n_spec).to(tl.int64)
+        valid_req0 = req_idx0 >= 0
+        safe_req0 = tl.where(valid_req0, req_idx0, 0)
+        temp = tl.where(
+            valid_req0,
+            tl.load(temperature_ptr + safe_req0).to(tl.float32),
+            0.0,
+        )
+        seed = tl.where(
+            valid_req0,
+            tl.load(seeds_ptr + safe_req0).to(tl.int64),
+            0,
+        )
+        pos0 = tl.load(sample_pos_ptr + b * n_spec).to(tl.int64) - 1
+
+        raw = tl.load(
+            raw_p0_ptr + b * raw_p0_stride_row + vocab_offs,
+            mask=in_unpadded,
+            other=0.0,
+        ).to(tl.float32)
+
+        if HAS_SOFTCAP:
+            y = raw / soft_cap
+            abs_y = tl.abs(y)
+            e = tl.exp(-2.0 * abs_y)
+            t = (1.0 - e) / (1.0 + e)
+            capped = tl.where(y >= 0.0, t, -t) * soft_cap
+        else:
+            capped = raw
+
+        scaled = capped * p0_scale
+        valid_logits = tl.where(in_unpadded, scaled, float("-inf"))
+
+        if WRITE_LOGITS_CACHE:
+            if req_idx0 >= 0:
+                if HAS_ROW_MAPPING:
+                    cache_row = tl.load(row_mapping_ptr + req_idx0).to(tl.int64)
+                else:
+                    cache_row = req_idx0
+                if cache_row >= 0:
+                    out_dtype = draft_logits_ptr.dtype.element_ty
+                    row_base = cache_row * draft_logits_stride_row
+                    to_store = tl.where(temp > 0.0, valid_logits, float("-inf")).to(
+                        out_dtype
+                    )
+                    tl.store(
+                        draft_logits_ptr + row_base + vocab_offs,
+                        to_store,
+                        mask=in_vocab,
+                    )
+
+        safe_temp = tl.where(temp > 0.0, temp, 1.0)
+        mixed = (
+            seed
+            ^ (pos0 * 0x9E3779B9)
+            ^ (chunk.to(tl.int64) * 0x517CC1B7)
+            ^ ((pos0 >> 32) * 0x85EBCA6B)
+        )
+        u = tl.rand(mixed.to(tl.uint32), local_offs.to(tl.int32)).to(tl.float32)
+        u = tl.minimum(tl.maximum(u, 1.0e-7), 1.0 - 1.0e-7)
+        gumbel = -tl.log(-tl.log(u))
+        scores = tl.where(in_unpadded, valid_logits / safe_temp + gumbel, float("-inf"))
+
+        best_score = tl.max(scores, axis=0)
+        best_local = tl.argmax(scores, axis=0)
+        stat_off = b * num_chunks + chunk
+        tl.store(out_chunk_score_ptr + stat_off, best_score)
+        tl.store(out_chunk_id_ptr + stat_off, (chunk_start + best_local).to(tl.int64))
+
+    @triton.jit
     def _compact_lilicorr_chain_sample_and_write_kernel(
         log_start_ptr,
         log_pair_ptr,
         cand_ids_ptr,
+        cand_lp_ptr,
+        precomputed_p0_tok_ptr,
         idx_map_ptr,
         sample_pos_ptr,
         temperature_ptr,
@@ -187,6 +379,7 @@ if _HAS_TRITON:
         unpadded_vocab_size,
         HAS_ROW_MAPPING: tl.constexpr,
         WRITE_LOGITS_CACHE: tl.constexpr,
+        HAS_PRECOMPUTED_P0: tl.constexpr,
         N_SPEC: tl.constexpr,
         TOPK: tl.constexpr,
     ):
@@ -197,7 +390,10 @@ if _HAS_TRITON:
         ``T > 0``) and updates ``draft_logits_values[cache_row, s, :]`` by
         clearing only the previous step's ``TOPK`` indices to ``-inf`` and
         scattering the new ``TOPK`` conditional log-potentials (zero 201K-vocab
-        loops or temporary buffers).
+        loops or temporary buffers). When ``HAS_PRECOMPUTED_P0`` is True and
+        ``T > 0``, slot 0 emits ``precomputed_p0_tok`` (whose full-vocab logits
+        were already written to ``draft_logits_values[cache_row, 0, :]``) and
+        seamlessly hands off to ``log_pair`` on top-K hit or ``cand_lp`` on miss.
         """
         b = tl.program_id(0)
         offs_k = tl.arange(0, TOPK)
@@ -225,61 +421,111 @@ if _HAS_TRITON:
             pos_s = tl.load(sample_pos_ptr + slot_idx).to(tl.int64) - 1
             cids = tl.load(cand_ids_ptr + slot_idx * TOPK + offs_k).to(tl.int64)
 
-            if temp > 0.0:
-                # Deterministic per-(seed, pos, slot) Philox uniform in (0, 1) -> Gumbel(0, 1)
-                mixed = (
-                    seed
-                    ^ (pos_s * 0x9E3779B9)
-                    ^ (s * 0x517CC1B7)
-                    ^ ((pos_s >> 32) * 0x85EBCA6B)
-                )
-                u = tl.rand(mixed.to(tl.uint32), offs_k.to(tl.int32)).to(tl.float32)
-                u = tl.minimum(tl.maximum(u, 1.0e-7), 1.0 - 1.0e-7)
-                gumbel = -tl.log(-tl.log(u))
-                score = node / temp + gumbel
+            if HAS_PRECOMPUTED_P0 and s == 0:
+                if temp > 0.0:
+                    tok0 = tl.load(precomputed_p0_tok_ptr + b).to(tl.int64)
+                    tl.store(draft_tokens_ptr + slot_idx, tok0)
+                    if N_SPEC > 1:
+                        eq_mask = (cids == tok0).to(tl.int32)
+                        hit_p0 = tl.sum(eq_mask, axis=0) > 0
+                        picked_k0 = tl.argmax(eq_mask, axis=0).to(tl.int64)
+                        pair_base = ((b * (N_SPEC - 1) + 0) * TOPK + picked_k0) * TOPK
+                        pair_node = tl.load(log_pair_ptr + pair_base + offs_k).to(
+                            tl.float32
+                        )
+                        fb_node = tl.load(
+                            cand_lp_ptr + (b * N_SPEC + 1) * TOPK + offs_k
+                        ).to(tl.float32)
+                        node = tl.where(hit_p0, pair_node, fb_node)
+                else:
+                    picked_k = tl.argmax(node, axis=0).to(tl.int64)
+                    sampled_tok = tl.load(cand_ids_ptr + slot_idx * TOPK + picked_k).to(
+                        tl.int64
+                    )
+                    tl.store(draft_tokens_ptr + slot_idx, sampled_tok)
+                    if WRITE_LOGITS_CACHE:
+                        if req_idx >= 0:
+                            if HAS_ROW_MAPPING:
+                                cache_row = tl.load(row_mapping_ptr + req_idx).to(
+                                    tl.int64
+                                )
+                            else:
+                                cache_row = req_idx
+                            if cache_row >= 0:
+                                row_step_base = (
+                                    cache_row * draft_logits_stride_row
+                                    + s * draft_logits_stride_step
+                                )
+                                prev_base = (cache_row * N_SPEC + s) * TOPK
+                                out_dtype = draft_logits_ptr.dtype.element_ty
+                                new_valid = (cids >= 0) & (cids < unpadded_vocab_size)
+                                tl.store(
+                                    draft_logits_ptr + row_step_base + cids,
+                                    node.to(out_dtype),
+                                    mask=new_valid,
+                                )
+                                tl.store(prev_cand_ids_ptr + prev_base + offs_k, cids)
+                    if N_SPEC > 1:
+                        pair_base = ((b * (N_SPEC - 1) + 0) * TOPK + picked_k) * TOPK
+                        node = tl.load(log_pair_ptr + pair_base + offs_k).to(tl.float32)
             else:
-                score = node
+                if temp > 0.0:
+                    # Deterministic per-(seed, pos, slot) Philox uniform in (0, 1) -> Gumbel(0, 1)
+                    mixed = (
+                        seed
+                        ^ (pos_s * 0x9E3779B9)
+                        ^ (s * 0x517CC1B7)
+                        ^ ((pos_s >> 32) * 0x85EBCA6B)
+                    )
+                    u = tl.rand(mixed.to(tl.uint32), offs_k.to(tl.int32)).to(tl.float32)
+                    u = tl.minimum(tl.maximum(u, 1.0e-7), 1.0 - 1.0e-7)
+                    gumbel = -tl.log(-tl.log(u))
+                    score = node / temp + gumbel
+                else:
+                    score = node
 
-            picked_k = tl.argmax(score, axis=0)
-            sampled_tok = tl.load(cand_ids_ptr + slot_idx * TOPK + picked_k).to(tl.int64)
-            tl.store(draft_tokens_ptr + slot_idx, sampled_tok)
+                picked_k = tl.argmax(score, axis=0).to(tl.int64)
+                sampled_tok = tl.load(cand_ids_ptr + slot_idx * TOPK + picked_k).to(
+                    tl.int64
+                )
+                tl.store(draft_tokens_ptr + slot_idx, sampled_tok)
 
-            if WRITE_LOGITS_CACHE:
-                if req_idx >= 0:
-                    if HAS_ROW_MAPPING:
-                        cache_row = tl.load(row_mapping_ptr + req_idx).to(tl.int64)
-                    else:
-                        cache_row = req_idx
-                    if cache_row >= 0:
-                        row_step_base = (
-                            cache_row * draft_logits_stride_row
-                            + s * draft_logits_stride_step
-                        )
-                        prev_base = (cache_row * N_SPEC + s) * TOPK
-                        old_ids = tl.load(prev_cand_ids_ptr + prev_base + offs_k).to(
-                            tl.int64
-                        )
-                        old_valid = (old_ids >= 0) & (old_ids < vocab_size)
-                        out_dtype = draft_logits_ptr.dtype.element_ty
-                        tl.store(
-                            draft_logits_ptr + row_step_base + old_ids,
-                            tl.full([TOPK], float("-inf"), dtype=tl.float32).to(
-                                out_dtype
-                            ),
-                            mask=old_valid,
-                        )
-                        tl.debug_barrier()
-                        new_valid = (cids >= 0) & (cids < unpadded_vocab_size)
-                        tl.store(
-                            draft_logits_ptr + row_step_base + cids,
-                            node.to(out_dtype),
-                            mask=new_valid,
-                        )
-                        tl.store(prev_cand_ids_ptr + prev_base + offs_k, cids)
+                if WRITE_LOGITS_CACHE:
+                    if req_idx >= 0:
+                        if HAS_ROW_MAPPING:
+                            cache_row = tl.load(row_mapping_ptr + req_idx).to(tl.int64)
+                        else:
+                            cache_row = req_idx
+                        if cache_row >= 0:
+                            row_step_base = (
+                                cache_row * draft_logits_stride_row
+                                + s * draft_logits_stride_step
+                            )
+                            prev_base = (cache_row * N_SPEC + s) * TOPK
+                            old_ids = tl.load(
+                                prev_cand_ids_ptr + prev_base + offs_k
+                            ).to(tl.int64)
+                            old_valid = (old_ids >= 0) & (old_ids < vocab_size)
+                            out_dtype = draft_logits_ptr.dtype.element_ty
+                            tl.store(
+                                draft_logits_ptr + row_step_base + old_ids,
+                                tl.full([TOPK], float("-inf"), dtype=tl.float32).to(
+                                    out_dtype
+                                ),
+                                mask=old_valid,
+                            )
+                            tl.debug_barrier()
+                            new_valid = (cids >= 0) & (cids < unpadded_vocab_size)
+                            tl.store(
+                                draft_logits_ptr + row_step_base + cids,
+                                node.to(out_dtype),
+                                mask=new_valid,
+                            )
+                            tl.store(prev_cand_ids_ptr + prev_base + offs_k, cids)
 
-            if s + 1 < N_SPEC:
-                pair_base = ((b * (N_SPEC - 1) + s) * TOPK + picked_k) * TOPK
-                node = tl.load(log_pair_ptr + pair_base + offs_k).to(tl.float32)
+                if s + 1 < N_SPEC:
+                    pair_base = ((b * (N_SPEC - 1) + s) * TOPK + picked_k) * TOPK
+                    node = tl.load(log_pair_ptr + pair_base + offs_k).to(tl.float32)
 
 
 def extract_softcapped_topk_logprobs(
@@ -370,6 +616,127 @@ def extract_softcapped_topk_logprobs(
     return candidate_log_probs, candidate_ids
 
 
+def sample_full_vocab_p0_and_write_draft_logits(
+    *,
+    raw_logits_p0: torch.Tensor,
+    idx_map: torch.Tensor,
+    sample_pos: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    draft_logits_values: torch.Tensor | None = None,
+    draft_logits_row_mapping: torch.Tensor | None = None,
+    soft_cap: float = INKLING2_LOGIT_SOFT_CAP,
+    unpadded_vocab_size: int = INKLING2_UNPADDED_VOCAB_SIZE,
+    p0_scale: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Lossless full-vocab ``p0`` sampler + slot-0 ``draft_logits_values`` writer.
+
+    For ``T > 0`` rows, applies exact FP32 soft-cap-before-mask to
+    ``raw_logits_p0 [B, V]`` (scaled by ``p0_scale``), writes the full row to
+    ``draft_logits_values[cache_row, 0, :]``, and returns sampled ``p0_tok [B]``
+    drawn via exact Gumbel-max over ``[0, unpadded_vocab_size)``.
+    For ``T <= 0`` rows, clears ``draft_logits_values[cache_row, 0, :]`` to
+    ``-inf`` so subsequent greedy sparse writes leave zero stale entries.
+    """
+    bsz, raw_vocab_dim = raw_logits_p0.shape
+    n_spec = int(idx_map.shape[1])
+    write_cache = draft_logits_values is not None
+    vocab_size = int(draft_logits_values.shape[-1]) if write_cache else int(raw_vocab_dim)
+    valid_vocab = min(int(raw_vocab_dim), int(unpadded_vocab_size), vocab_size)
+    has_softcap = soft_cap is not None and soft_cap > 0.0
+
+    if _HAS_TRITON and raw_logits_p0.is_cuda and generator is None:
+        raw_p0 = raw_logits_p0.contiguous()
+        imap = idx_map.contiguous()
+        spos = sample_pos.contiguous()
+        temp = temperature.contiguous()
+        sds = seeds.contiguous()
+        has_rmap = draft_logits_row_mapping is not None
+        rmap_arg = draft_logits_row_mapping.contiguous() if has_rmap else imap
+        dl_arg = draft_logits_values if write_cache else raw_p0
+        dl_s0 = draft_logits_values.stride(0) if write_cache else 0
+
+        chunk_size = 1024
+        num_chunks = (vocab_size + chunk_size - 1) // chunk_size
+        chunk_scores = torch.empty((bsz, num_chunks), dtype=torch.float32, device=raw_p0.device)
+        chunk_ids = torch.empty((bsz, num_chunks), dtype=torch.int64, device=raw_p0.device)
+
+        _full_vocab_p0_gumbel_and_write_kernel[(bsz, num_chunks)](
+            raw_p0,
+            raw_p0.stride(0),
+            imap,
+            spos,
+            temp,
+            sds,
+            rmap_arg,
+            dl_arg,
+            dl_s0,
+            chunk_scores,
+            chunk_ids,
+            vocab_size,
+            valid_vocab,
+            float(soft_cap) if has_softcap else 1.0,
+            float(p0_scale),
+            num_chunks,
+            n_spec,
+            HAS_ROW_MAPPING=has_rmap,
+            WRITE_LOGITS_CACHE=write_cache,
+            HAS_SOFTCAP=has_softcap,
+            CHUNK_SIZE=chunk_size,
+            num_warps=4,
+        )
+        best_chunk = chunk_scores.argmax(dim=-1, keepdim=True)
+        return chunk_ids.gather(-1, best_chunk).squeeze(-1)
+
+    # Pure-PyTorch fallback (CPU unit tests / non-Triton environments)
+    req_idx0 = idx_map[:, 0]
+    safe_req0 = req_idx0.clamp_min(0)
+    req_temp = torch.where(
+        req_idx0 >= 0,
+        temperature[safe_req0].float(),
+        torch.zeros_like(safe_req0, dtype=torch.float32),
+    )
+    is_stoch = req_temp > 0.0
+    safe_temp = torch.where(is_stoch, req_temp, torch.ones_like(req_temp)).unsqueeze(-1)
+
+    p0_logits = apply_softcap_and_vocab_mask(
+        raw_logits_p0,
+        soft_cap=soft_cap,
+        unpadded_vocab_size=valid_vocab,
+    )
+    if p0_scale != 1.0:
+        p0_logits = torch.where(
+            torch.isfinite(p0_logits), p0_logits * float(p0_scale), p0_logits
+        )
+
+    valid_slice = p0_logits[:, :valid_vocab]
+    u = torch.empty_like(valid_slice).uniform_(1.0e-7, 1.0 - 1.0e-7, generator=generator)
+    gumbel = -torch.log(-torch.log(u))
+    p0_tok = (valid_slice / safe_temp + gumbel).argmax(dim=-1)
+
+    if write_cache:
+        logits_dtype = draft_logits_values.dtype
+        for b in range(bsz):
+            r_idx = int(idx_map[b, 0].item())
+            if r_idx < 0:
+                continue
+            c_row = (
+                int(draft_logits_row_mapping[r_idx].item())
+                if draft_logits_row_mapping is not None
+                else r_idx
+            )
+            if c_row < 0:
+                continue
+            draft_logits_values[c_row, 0].fill_(float("-inf"))
+            if bool(is_stoch[b].item()):
+                copy_v = min(vocab_size, p0_logits.shape[-1])
+                draft_logits_values[c_row, 0, :copy_v] = p0_logits[b, :copy_v].to(
+                    dtype=logits_dtype
+                )
+    return p0_tok
+
+
 def compact_sample_and_write_draft_logits_torch(
     *,
     log_start: torch.Tensor,
@@ -383,6 +750,8 @@ def compact_sample_and_write_draft_logits_torch(
     prev_cand_ids: torch.Tensor | None = None,
     unpadded_vocab_size: int = INKLING2_UNPADDED_VOCAB_SIZE,
     generator: torch.Generator | None = None,
+    precomputed_p0_tok: torch.Tensor | None = None,
+    cand_log_probs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Pure-PyTorch compact ``K``-candidate chain sampler + sparse cache update.
 
@@ -401,11 +770,34 @@ def compact_sample_and_write_draft_logits_torch(
     )
     is_stoch = req_temp > 0.0
     safe_temp = torch.where(is_stoch, req_temp, torch.ones_like(req_temp)).unsqueeze(-1)
+    use_pre_p0 = precomputed_p0_tok is not None and cand_log_probs is not None
 
     node = log_start.float()
     pot_list: list[torch.Tensor] = []
     for s in range(n_spec):
         pot_list.append(node)
+        if use_pre_p0 and s == 0:
+            # Greedy rows still sample from log_start; stochastic rows use precomputed_p0_tok
+            greedy_k = node.argmax(dim=-1)
+            greedy_tok = torch.gather(cand_ids[:, 0, :], 1, greedy_k.unsqueeze(-1)).squeeze(-1)
+            tok0 = precomputed_p0_tok[:bsz].to(dtype=torch.int64)
+            sampled_tok = torch.where(is_stoch, tok0, greedy_tok)
+            draft_tokens_out[:bsz, 0] = sampled_tok
+            if n_spec > 1:
+                eq_mask = cand_ids[:, 0, :] == tok0.unsqueeze(-1)
+                hit_p0 = eq_mask.any(dim=-1)
+                matched_k = eq_mask.to(dtype=torch.int64).argmax(dim=-1)
+                eff_k0 = torch.where(is_stoch, matched_k, greedy_k)
+                pair_next = torch.gather(
+                    log_pair[:, 0, :, :],
+                    1,
+                    eff_k0.view(-1, 1, 1).expand(-1, 1, k_cand),
+                ).squeeze(1)
+                fb_next = cand_log_probs[:, 1, :].float()
+                use_fb = is_stoch & (~hit_p0)
+                node = torch.where(use_fb.unsqueeze(-1), fb_next, pair_next)
+            continue
+
         u = torch.empty_like(node).uniform_(1.0e-7, 1.0 - 1.0e-7, generator=generator)
         gumbel = -torch.log(-torch.log(u))
         stoch_score = node / safe_temp + gumbel
@@ -427,7 +819,11 @@ def compact_sample_and_write_draft_logits_torch(
         logits_dtype = draft_logits_values.dtype
         neg_inf = torch.tensor(float("-inf"), dtype=logits_dtype, device=draft_logits_values.device)
         for b in range(bsz):
+            stoch_b = bool(is_stoch[b].item())
             for s in range(n_spec):
+                if use_pre_p0 and s == 0 and stoch_b:
+                    # Slot 0 full-vocab logits were already written by sample_full_vocab_p0
+                    continue
                 r_idx = int(idx_map[b, s].item())
                 if r_idx < 0:
                     continue
@@ -438,12 +834,12 @@ def compact_sample_and_write_draft_logits_torch(
                 )
                 if c_row < 0:
                     continue
-                if prev_cand_ids is not None:
+                if prev_cand_ids is not None and not (use_pre_p0 and s == 0):
                     old_ids = prev_cand_ids[c_row, s]
                     old_valid = (old_ids >= 0) & (old_ids < vocab_size)
                     if bool(old_valid.any()):
                         draft_logits_values[c_row, s, old_ids[old_valid]] = neg_inf
-                else:
+                elif not (use_pre_p0 and s == 0):
                     draft_logits_values[c_row, s].fill_(float("-inf"))
                 new_ids = cand_ids[b, s]
                 new_valid = (new_ids >= 0) & (new_ids < unpadded_vocab_size)
@@ -470,6 +866,8 @@ def compact_sample_and_write_draft_logits(
     draft_logits_row_mapping: torch.Tensor | None = None,
     prev_cand_ids: torch.Tensor | None = None,
     unpadded_vocab_size: int = INKLING2_UNPADDED_VOCAB_SIZE,
+    precomputed_p0_tok: torch.Tensor | None = None,
+    cand_log_probs: torch.Tensor | None = None,
 ) -> None:
     """CUDA-graph-safe compact K-candidate chain sampler + sparse draft_logits updater.
 
@@ -480,6 +878,7 @@ def compact_sample_and_write_draft_logits(
     """
     bsz, n_spec, k_cand = cand_ids.shape
     is_pow2_k = k_cand > 0 and (k_cand & (k_cand - 1)) == 0
+    has_pre_p0 = precomputed_p0_tok is not None and cand_log_probs is not None
     if (
         _HAS_TRITON
         and log_start.is_cuda
@@ -490,6 +889,8 @@ def compact_sample_and_write_draft_logits(
         ls = log_start.contiguous()
         lp = log_pair.contiguous()
         cids = cand_ids.contiguous()
+        clp_arg = cand_log_probs.contiguous() if has_pre_p0 else ls
+        p0_arg = precomputed_p0_tok.contiguous() if has_pre_p0 else cids
         imap = idx_map.contiguous()
         spos = sample_pos.contiguous()
         temp = temperature.contiguous()
@@ -512,6 +913,8 @@ def compact_sample_and_write_draft_logits(
             ls,
             lp,
             cids,
+            clp_arg,
+            p0_arg,
             imap,
             spos,
             temp,
@@ -526,6 +929,7 @@ def compact_sample_and_write_draft_logits(
             unpadded_vocab_size,
             HAS_ROW_MAPPING=has_rmap,
             WRITE_LOGITS_CACHE=write_cache,
+            HAS_PRECOMPUTED_P0=has_pre_p0,
             N_SPEC=n_spec,
             TOPK=k_cand,
             num_warps=1,
@@ -543,6 +947,8 @@ def compact_sample_and_write_draft_logits(
         draft_logits_row_mapping=draft_logits_row_mapping,
         prev_cand_ids=prev_cand_ids,
         unpadded_vocab_size=unpadded_vocab_size,
+        precomputed_p0_tok=precomputed_p0_tok,
+        cand_log_probs=cand_log_probs,
     )
 
 
@@ -2606,17 +3012,43 @@ if _VLLM_AVAILABLE:
             )
             draft_logits_row_mapping = getattr(self.draft_logits, "row_mapping", None)
             cand_ids = reranked["candidate_ids"]  # [num_reqs, n_spec, K]
+            cand_lp = reranked["candidate_log_probs"]  # [num_reqs, n_spec, K]
             log_start = reranked["log_start"]  # [num_reqs, K]
             log_pair = reranked["log_pair"]  # [num_reqs, n_spec - 1, K, K]
             idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
             sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
 
             if use_fast:
+                stoch_cfg = get_stoch_serving_config()
+                eff_log_start, eff_log_pair = apply_stochastic_factor_calibration(
+                    log_start=log_start,
+                    log_pair=log_pair,
+                    cand_log_probs=cand_lp,
+                    idx_map=idx_map,
+                    temperature=self.temperature,
+                    start_scale=stoch_cfg["start_scale"],
+                    pair_scale=stoch_cfg["pair_scale"],
+                    backbone_blend=stoch_cfg["backbone_blend"],
+                )
+                pre_p0_tok: torch.Tensor | None = None
+                if stoch_cfg["full_vocab_p0"]:
+                    pre_p0_tok = sample_full_vocab_p0_and_write_draft_logits(
+                        raw_logits_p0=raw_logits[:, 0, :],
+                        idx_map=idx_map,
+                        sample_pos=sample_pos,
+                        temperature=self.temperature,
+                        seeds=self.seeds,
+                        draft_logits_values=draft_logits_values,
+                        draft_logits_row_mapping=draft_logits_row_mapping,
+                        soft_cap=self.model.spec.final_logit_softcapping,
+                        unpadded_vocab_size=self.model.spec.unpadded_vocab_size,
+                        p0_scale=stoch_cfg["p0_scale"],
+                    )
                 # Fused compact K=8 sequential sampling + sparse undo/write into
                 # draft_logits_values (zero 201K-vocab loops, 100% lossless T=0/T=1).
                 compact_sample_and_write_draft_logits(
-                    log_start=log_start,
-                    log_pair=log_pair,
+                    log_start=eff_log_start,
+                    log_pair=eff_log_pair,
                     cand_ids=cand_ids,
                     idx_map=idx_map,
                     sample_pos=sample_pos,
@@ -2627,6 +3059,8 @@ if _VLLM_AVAILABLE:
                     draft_logits_row_mapping=draft_logits_row_mapping,
                     prev_cand_ids=self._prev_draft_cand_ids,
                     unpadded_vocab_size=self.model.spec.unpadded_vocab_size,
+                    precomputed_p0_tok=pre_p0_tok,
+                    cand_log_probs=cand_lp if pre_p0_tok is not None else None,
                 )
                 return
 
